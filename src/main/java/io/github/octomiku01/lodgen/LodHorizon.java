@@ -23,6 +23,7 @@ import java.util.zip.GZIPInputStream;
 import java.util.zip.GZIPOutputStream;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking;
 import net.minecraft.resources.Identifier;
+import net.minecraft.server.MinecraftServer;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
@@ -197,6 +198,32 @@ final class LodHorizon {
     }
 
     /** Forgets what this player got in this dimension, e.g. after Voxy's data was deleted: they get it again */
+    /**
+     * Forgets which horizon chunks this player got, in every dimension, so they are sent again: their Voxy data is gone
+     *
+     * @param host whether the player is the single player host, whose files are elsewhere
+     */
+    synchronized void clearAll(MinecraftServer server, UUID id, boolean host) {
+        Map<ResourceKey<Level>, Watcher> loaded = this.watchers.getOrDefault(id, Map.of());
+        Path root = server.getWorldPath(LevelResource.ROOT).resolve("lodgen").resolve("horizon");
+        Path folder = host ? root : root.resolve("players").resolve(id.toString());
+        for (ResourceKey<Level> key : server.levelKeys()) {
+            Watcher watcher = loaded.get(key);
+            if (watcher != null) {
+                watcher.done.clear();
+                watcher.unsaved = true;
+                watcher.started = false;
+            } else {
+                Identifier name = key.identifier();
+                try {
+                    Files.deleteIfExists(folder.resolve(name.getNamespace()).resolve(name.getPath() + ".bin"));
+                } catch (IOException e) {
+                    LodGen.LOGGER.warn("Could not reset the horizon of {} in {}: {}", id, name, e.toString());
+                }
+            }
+        }
+    }
+
     synchronized void clear(Target target) {
         Watcher watcher = this.watcherOf(target);
         watcher.done.clear();

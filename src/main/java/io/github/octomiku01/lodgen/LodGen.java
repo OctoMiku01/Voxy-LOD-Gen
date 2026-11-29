@@ -47,6 +47,13 @@ public class LodGen implements ModInitializer {
                 generator.requestProgress(context.player());
             }
         });
+        PayloadTypeRegistry.clientboundPlay().register(VoxyMarkerPayload.TYPE, VoxyMarkerPayload.CODEC);
+        PayloadTypeRegistry.serverboundPlay().register(VoxyMarkerPayload.State.TYPE, VoxyMarkerPayload.State.CODEC);
+        ServerPlayNetworking.registerGlobalReceiver(VoxyMarkerPayload.State.TYPE, (payload, context) -> {
+            if (generator != null) {
+                generator.voxyMarker(context.player(), payload.marker());
+            }
+        });
         PayloadTypeRegistry.serverboundPlay().register(MapFocusPayload.TYPE, MapFocusPayload.CODEC);
         ServerPlayNetworking.registerGlobalReceiver(MapFocusPayload.TYPE, (payload, context) -> {
             if (generator != null) {

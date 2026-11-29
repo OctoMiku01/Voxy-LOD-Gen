@@ -10,9 +10,11 @@ import java.io.BufferedOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
+import java.security.SecureRandom;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -35,6 +37,7 @@ import net.minecraft.ChatFormatting;
 import net.minecraft.commands.Commands;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.MutableComponent;
+import net.minecraft.resources.Identifier;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ChunkTrackingView;
@@ -866,6 +869,74 @@ final class LodGenerator {
             this.pausedPlayers.remove(player.getUUID());
         }
         return true;
+    }
+
+    /**
+     * What the client found with Voxy's data for this server (see {@link VoxyMarkerPayload}). A missing or other
+     * marker means Voxy's data was deleted or is new: everything is sent again. Players who never got a marker (the
+     * first time with this version) only get one, so an update does not send everything to everyone again.
+     */
+    void voxyMarker(ServerPlayer player, long found) {
+        Path file = this.server.getWorldPath(LevelResource.ROOT).resolve("lodgen").resolve("players")
+                .resolve(player.getUUID().toString()).resolve("voxy-marker.txt");
+        long marker = 0;
+        try {
+            if (Files.exists(file)) {
+                marker = Long.parseUnsignedLong(Files.readString(file, StandardCharsets.UTF_8).trim(), 16);
+            }
+        } catch (IOException | NumberFormatException e) {
+            LodGen.LOGGER.warn("Could not read {}: {}", file, e.toString());
+        }
+        if (marker == 0) {
+            do {
+                marker = new SecureRandom().nextLong();
+            } while (marker == 0);
+            try {
+                Files.createDirectories(file.getParent());
+                Files.writeString(file, Long.toHexString(marker), StandardCharsets.UTF_8);
+            } catch (IOException e) {
+                LodGen.LOGGER.warn("Could not write {}: {}", file, e.toString());
+                return;
+            }
+        } else if (found != marker) {
+            boolean host = this.localVoxy && this.server.isSingleplayerOwner(player.nameAndId());
+            this.resetAll(player.getUUID(), host);
+            LodGen.LOGGER.info("{} has no Voxy data from this server (new or deleted): sending all their LODs again", player.getScoreboardName());
+            this.server.execute(() -> player.sendSystemMessage(LodChat.tag()
+                    .append(LodChat.label("Your Voxy data for this server is new: all your LODs are sent again"))));
+        }
+        if (found != marker && ServerPlayNetworking.canSend(player, VoxyMarkerPayload.TYPE)) {
+            ServerPlayNetworking.send(player, new VoxyMarkerPayload(marker));
+        }
+    }
+
+    /** Forgets which LODs and horizon this player got, in every dimension, so all of it is sent again */
+    private void resetAll(UUID id, boolean host) {
+        Map<ResourceKey<Level>, Progress> loaded = this.progress.getOrDefault(id, Map.of());
+        Path lodgen = this.server.getWorldPath(LevelResource.ROOT).resolve("lodgen");
+        for (ResourceKey<Level> key : this.server.levelKeys()) {
+            Progress progress = loaded.get(key);
+            if (progress != null) {
+                progress.clear();
+                continue;
+            }
+            // Not loaded: the files go, also the host's from before other players got LODs
+            Identifier name = key.identifier();
+            String fileName = name.getPath() + ".bin";
+            try {
+                Files.deleteIfExists(lodgen.resolve("players").resolve(id.toString()).resolve(name.getNamespace()).resolve(fileName));
+                if (host) {
+                    Files.deleteIfExists(lodgen.resolve(name.getNamespace()).resolve(fileName));
+                }
+            } catch (IOException e) {
+                LodGen.LOGGER.warn("Could not reset the LODs of {} in {}: {}", id, name, e.toString());
+            }
+        }
+        // The scheduler may have loaded a dimension from its file meanwhile
+        this.progress.getOrDefault(id, Map.of()).values().forEach(Progress::clear);
+        if (this.horizon != null) {
+            this.horizon.clearAll(this.server, id, host);
+        }
     }
 
     /** Forgets which LODs this player already got in their current dimension, so they are sent again */

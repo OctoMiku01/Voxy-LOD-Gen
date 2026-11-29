@@ -113,7 +113,9 @@ created on first start:
   operators pauses or resumes for everyone; from the server console `/lodgen pause` does the same)
 - `/lodgen performance [very_low|low|balanced|fast|full|custom <threads>]` (operators only) shows or changes the CPU
   preset on the fly and saves it to `config/lodgen.json`
-- `/lodgen reset` sends your LODs of the current dimension again, e.g. after deleting Voxy's data or updating this mod
+- `/lodgen reset` sends your LODs of the current dimension again, e.g. after updating this mod. After deleting Voxy's data
+  this happens by itself: the client keeps a marker from the server next to Voxy's data (`lodgen-marker`), and when it
+  is gone on joining, the server sends all LODs again, in every dimension
 - `/lodgen compare` compares the LODs around you with the real chunks there (for finding generation differences)
 - `/lodgen pregen [radius]` (operators only) prepares what the server keeps for everyone around where it runs (the
   spawn from the console), up to `horizonRadius` or the given radius in chunks: the structures for the 3D map, then the
