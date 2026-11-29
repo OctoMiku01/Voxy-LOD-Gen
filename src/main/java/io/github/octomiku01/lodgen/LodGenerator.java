@@ -63,6 +63,10 @@ final class LodGenerator {
      */
     private static final long RATE_WINDOW_MILLIS = 60_000;
     private static final long RETRY_MILLIS = 2_000;
+    /** How often the time left is estimated; it looks at every chunk still to come, see {@link #workLeft} */
+    private static final long ESTIMATE_INTERVAL_MILLIS = 30_000;
+    /** Beyond this many chunks in the radius, the time left is estimated from a grid of samples */
+    private static final int MAX_ESTIMATE_SAMPLES = 100_000;
     /** Moving this many chunks restarts the search at the player, so nearby gaps are filled first */
     private static final int RESCAN_DISTANCE = 8;
     private static final int MAX_LOGGED_ERRORS = 10;
@@ -160,6 +164,8 @@ final class LodGenerator {
         BorderBounds border = BorderBounds.EVERYWHERE;
         double tokens;
         long lastRefill;
+        /** Roughly how long until terrain and details reach the radius, in seconds; -1 while unknown */
+        volatile double secondsLeft = -1;
 
         Progress(Path file, @Nullable Path legacyFile) {
             this.file = file;
@@ -340,6 +346,29 @@ final class LodGenerator {
         }
     }
 
+    /**
+     * How long the workers take for a chunk of one kind, averaged over the last thousand chunks or so. The time is
+     * measured on the clock, so it includes waiting for a core while the game or other workers use them
+     */
+    private static final class ChunkCost {
+        private double nanosPerChunk; // 0 until the first chunk of this kind
+
+        synchronized void add(long nanos, int chunks) {
+            if (chunks <= 0) {
+                return;
+            }
+            double sample = (double) nanos / chunks;
+            // A tile of 256 chunks counts about as much as 256 single chunks
+            double weight = 1 - Math.exp(-chunks / 1024.0);
+            this.nanosPerChunk = this.nanosPerChunk == 0 ? sample : this.nanosPerChunk + (sample - this.nanosPerChunk) * weight;
+        }
+
+        /** Seconds of one worker per chunk; 0 while nothing was measured */
+        synchronized double seconds() {
+            return this.nanosPerChunk / 1e9;
+        }
+    }
+
     private enum Join { ADDED, ALREADY, TOO_LATE }
 
     /**
@@ -465,6 +494,10 @@ final class LodGenerator {
     private final AtomicLong builtTerrain = new AtomicLong();
     private final AtomicLong builtFeatures = new AtomicLong();
     private final AtomicLong builtSaved = new AtomicLong();
+    /** Worker time per chunk of the same three kinds, for the time left */
+    private final ChunkCost costTerrain = new ChunkCost();
+    private final ChunkCost costFeatures = new ChunkCost();
+    private final ChunkCost costSaved = new ChunkCost();
     private final AtomicLong sent = new AtomicLong();
     private final AtomicInteger errors = new AtomicInteger();
     /** Workers wake the scheduler through this as soon as they finish a chunk */
@@ -484,6 +517,9 @@ final class LodGenerator {
     private volatile boolean throttled;
     private volatile double rate;
     private int turn; // scheduler thread only
+    /** The players fillQueue takes turns between, with their progress, so a new task can go to all of them; scheduler thread only */
+    private List<Viewer> activeViewers = List.of();
+    private Map<Viewer, Progress> activeProgress = Map.of();
 
     /**
      * @param benchmark generate around the world spawn without a player and discard the result, to measure speed
@@ -855,8 +891,8 @@ final class LodGenerator {
                     rings += ", horizon " + ringStatus(horizon.ring(), horizon.toRing()) + " (" + horizon.done() + " LODs, "
                             + String.format("%.0f/s", horizon.rate()) + (horizon.waiting() != null ? ", waits: " + horizon.waiting() : "") + ")";
                 }
-                text.append(String.format("; %s in %s: %s, %d LOD chunks", viewer.name, viewer.level.dimension().identifier(),
-                        rings, progress.doneCount()));
+                text.append(String.format("; %s in %s: %s, %d LOD chunks, time left: %s", viewer.name, viewer.level.dimension().identifier(),
+                        rings, progress.doneCount(), timeLeft(progress.secondsLeft)));
             }
         } else if (asking != null) {
             text.append("; you get no LODs (this mod or Voxy is missing on your client)");
@@ -942,6 +978,7 @@ final class LodGenerator {
                 if (this.getsHorizon(viewer)) {
                     text.append(LodChat.separator()).append(LodChat.value(this.horizon.status(horizonTarget(viewer)).done())).append(LodChat.label(" horizon"));
                 }
+                text.append(LodChat.newLine()).append(LodChat.label("  Time left  ")).append(LodChat.value(timeLeft(progress.secondsLeft)));
             }
         } else if (asking != null) {
             text.append(LodChat.newLine()).append(Component.literal("You get no LODs: this mod or Voxy is missing on your client")
@@ -1004,7 +1041,8 @@ final class LodGenerator {
                 continue;
             }
             Progress progress = this.progressOf(viewer);
-            text.append(LodChat.newLine()).append(LodChat.label("  Terrain  ")).append(LodChat.progress(progress.terrain.shownRing, viewer.radius));
+            text.append(LodChat.newLine()).append(LodChat.label("  Terrain  ")).append(LodChat.progress(progress.terrain.shownRing, viewer.radius))
+                    .append(LodChat.separator()).append(LodChat.label("time left ")).append(LodChat.value(timeLeft(progress.secondsLeft)));
             if (viewer.focusRadius > 0) {
                 text.append(LodChat.label("  3D map open at ")).append(LodChat.value(viewer.focusX * 16 + ", " + viewer.focusZ * 16));
             }
@@ -1080,6 +1118,7 @@ final class LodGenerator {
         ArrayDeque<long[]> samples = new ArrayDeque<>();
         samples.add(new long[] {lastSave, 0});
         long lastStructures = 0;
+        long lastEstimate = 0;
         while (this.running) {
             try {
                 boolean full = false;
@@ -1106,6 +1145,10 @@ final class LodGenerator {
                     }
                     generatedAtLastStats = total;
                     lastStats = now;
+                }
+                if (now - lastEstimate >= ESTIMATE_INTERVAL_MILLIS) {
+                    this.estimateTimeLeft();
+                    lastEstimate = now;
                 }
                 if (now - lastStructures >= STRUCTURES_INTERVAL_MILLIS) {
                     this.sendMapProgress(now);
@@ -1166,6 +1209,8 @@ final class LodGenerator {
             active.add(viewer);
             progresses.put(viewer, progress);
         }
+        this.activeViewers = active;
+        this.activeProgress = progresses;
 
         // Workers usually free one slot at a time: start with a different player each time, or the first one in the
         // list would take every free slot
@@ -1250,6 +1295,196 @@ final class LodGenerator {
             progress.tokens = Math.min(limit, progress.tokens + (now - progress.lastRefill) * limit / 1000.0);
         }
         progress.lastRefill = now;
+    }
+
+    /**
+     * Hands a new task also to the other players in the same dimension who need it. Their walks start where they look
+     * and go round the other way, so they seldom reach a chunk while it is still being built for someone else: two
+     * players close to each other would cause most chunks to be built twice
+     */
+    private void shareTask(Viewer builtFor, Dimension dimension, Task task, int chunkX, int chunkZ) {
+        for (Viewer other : this.activeViewers) {
+            if (other.id.equals(builtFor.id) || other.level != builtFor.level) {
+                continue;
+            }
+            Progress progress = this.activeProgress.get(other);
+            if (progress == null || progress.tokens < 1 || progress.terrain.ring < 0) {
+                continue;
+            }
+            long dx = chunkX - progress.centerX;
+            long dz = chunkZ - progress.centerZ;
+            long limit = task.features ? this.featureRadius(other) : other.radius;
+            if (dx * dx + dz * dz > limit * limit || progress.viewDistance > 0
+                    && ChunkTrackingView.isWithinDistance(progress.centerX, progress.centerZ, progress.viewDistance, chunkX, chunkZ, false)) {
+                continue;
+            }
+            int wanted = this.wanted(task, progress);
+            if (wanted == 0) {
+                continue;
+            }
+            LodSink sink = other.host ? dimension.hostSink()
+                    : other.player == null ? LodSink.DISCARD : new NetworkSink(other.player, other.level.dimension());
+            if (sink == null) {
+                continue;
+            }
+            Load load = this.loads.computeIfAbsent(other.id, id -> new Load());
+            if (task.add(new Recipient(sink, progress, load)) == Join.ADDED) {
+                progress.tokens -= wanted;
+            }
+        }
+    }
+
+    /**
+     * Estimates for each player how long until their terrain and details reach the radius: the chunks still to come
+     * times what such chunks took lately, shared among the workers and the other players who need work. Players
+     * close to each other share most chunks (see {@link #shareTask}), so they count less. Not the 3D map or the
+     * horizon. Players who get LODs over the network take at least as long as their send rate allows
+     */
+    private void estimateTimeLeft() {
+        Map<Viewer, Progress> progresses = new HashMap<>();
+        Map<Viewer, long[]> work = new HashMap<>();
+        for (Viewer viewer : this.viewers) {
+            Progress progress = this.progressOf(viewer);
+            progresses.put(viewer, progress);
+            long[] left = this.workLeft(viewer, progress);
+            if (left == null) {
+                progress.secondsLeft = -1;
+            } else {
+                work.put(viewer, left);
+            }
+        }
+        double terrain = this.costTerrain.seconds();
+        double features = this.costFeatures.seconds();
+        // Reading a real chunk costs about as much as building terrain; until one was read, that is close enough
+        double saved = this.costSaved.seconds() > 0 ? this.costSaved.seconds() : terrain;
+        for (Map.Entry<Viewer, long[]> entry : work.entrySet()) {
+            Viewer viewer = entry.getKey();
+            long[] left = entry.getValue();
+            Progress progress = progresses.get(viewer);
+            long chunks = left[0] + left[1] + left[2];
+            if (chunks == 0) {
+                progress.secondsLeft = 0;
+                continue;
+            }
+            if (left[0] > 0 && terrain == 0 || left[1] > 0 && features == 0 || left[2] > 0 && saved == 0) {
+                // Nothing of that kind built yet: no idea how long it takes here
+                progress.secondsLeft = -1;
+                continue;
+            }
+            // Every other player who needs work takes a share of the workers, less the closer they are
+            double sharing = 1;
+            for (Map.Entry<Viewer, long[]> other : work.entrySet()) {
+                Viewer otherViewer = other.getKey();
+                long[] otherLeft = other.getValue();
+                if (otherViewer == viewer || otherLeft[0] + otherLeft[1] + otherLeft[2] == 0) {
+                    continue;
+                }
+                if (otherViewer.level != viewer.level) {
+                    sharing += 1;
+                } else {
+                    Progress otherProgress = progresses.get(otherViewer);
+                    double distance = Math.hypot(otherProgress.centerX - progress.centerX, otherProgress.centerZ - progress.centerZ);
+                    sharing += Math.clamp(distance / (2.0 * Math.max(1, viewer.radius)), 0, 1);
+                }
+            }
+            double seconds = (left[0] * terrain + left[1] * features + left[2] * saved) * sharing / Math.max(1, this.threads());
+            if (!viewer.host) {
+                seconds = Math.max(seconds, (double) chunks / this.config.maxChunksPerSecondPerPlayer);
+            }
+            progress.secondsLeft = seconds;
+        }
+    }
+
+    /**
+     * The chunks a player still needs up to the radius: {terrain only, with features, real ones from the save}. Only
+     * the rings their walks have not passed yet count. With a large radius only a grid of samples is looked at.
+     *
+     * @return null if their walk has not started or their dimension gets no LODs
+     */
+    private long @Nullable [] workLeft(Viewer viewer, Progress progress) {
+        Dimension dimension = this.dimensions.get(viewer.level.dimension());
+        if (dimension == null || dimension.builder == null || progress.terrain.ring < 0) {
+            return null;
+        }
+        long[] left = new long[3];
+        int radius = viewer.radius;
+        int featureRadius = this.featureRadius(viewer);
+        boolean terrainFirst = this.config.terrainFirst;
+        int terrainFrom = progress.terrain.ring;
+        int detailsFrom = progress.details.ring;
+        if (terrainFrom > radius && (!terrainFirst || detailsFrom > featureRadius)) {
+            return left;
+        }
+        double positions = (2.0 * radius + 1) * (2.0 * radius + 1);
+        int step = (int) Math.max(1, Math.ceil(Math.sqrt(positions / MAX_ESTIMATE_SAMPLES)));
+        long weight = (long) step * step;
+        long radiusSquared = (long) radius * radius;
+        long featureSquared = (long) featureRadius * featureRadius;
+        BorderBounds border = progress.border;
+        for (int dx = -radius; dx <= radius; dx += step) {
+            for (int dz = -radius; dz <= radius; dz += step) {
+                long distanceSquared = (long) dx * dx + (long) dz * dz;
+                if (distanceSquared > radiusSquared) {
+                    continue;
+                }
+                int ring = Math.max(Math.abs(dx), Math.abs(dz));
+                boolean terrain = ring >= terrainFrom;
+                boolean details = terrainFirst ? ring >= detailsFrom && distanceSquared <= featureSquared : terrain && ring <= featureRadius;
+                if (!terrain && !details) {
+                    continue;
+                }
+                int chunkX = progress.centerX + dx;
+                int chunkZ = progress.centerZ + dz;
+                if (!border.contains(chunkX, chunkZ) || progress.viewDistance > 0
+                        && ChunkTrackingView.isWithinDistance(progress.centerX, progress.centerZ, progress.viewDistance, chunkX, chunkZ, false)) {
+                    continue;
+                }
+                long key = pack(chunkX, chunkZ);
+                int savedAt = dimension.saved.savedAt(chunkX, chunkZ);
+                if (savedAt != 0) {
+                    if (terrain && this.config.sendSavedChunks && !progress.hasSaved(key, savedAt)) {
+                        left[2] += weight;
+                    }
+                } else if (terrainFirst) {
+                    // First the terrain, later the details replace it: both are work
+                    if (terrain && !progress.isDone(key, false)) {
+                        left[0] += weight;
+                    }
+                    if (details && !progress.isDone(key, true)) {
+                        left[1] += weight;
+                    }
+                } else if (details) {
+                    if (!progress.isDone(key, true)) {
+                        left[1] += weight;
+                    }
+                } else if (!progress.isDone(key, false)) {
+                    left[0] += weight;
+                }
+            }
+        }
+        return left;
+    }
+
+    /** Like "about 1 h 20 min", for the status */
+    static String timeLeft(double seconds) {
+        if (seconds < 0) {
+            return "estimating";
+        }
+        if (seconds == 0) {
+            return "done";
+        }
+        long minutes = Math.round(seconds / 60);
+        if (minutes < 1) {
+            return "less than a minute";
+        }
+        if (minutes < 60) {
+            return "about " + minutes + " min";
+        }
+        // Rounded to 5 minutes above an hour and to 30 above ten hours: the estimate is not that exact
+        long rounded = minutes < 600 ? Math.round(minutes / 5.0) * 5 : Math.round(minutes / 30.0) * 30;
+        long hours = rounded / 60;
+        long rest = rounded % 60;
+        return "about " + hours + " h" + (rest == 0 ? "" : " " + rest + " min");
     }
 
     private static String ringStatus(int ring, int limit) {
@@ -1438,6 +1673,7 @@ final class LodGenerator {
                 tasks.put(taskKey, task);
                 load.built.addAndGet((long) size * size);
                 progress.tokens -= this.wanted(task, progress);
+                this.shareTask(viewer, dimension, task, chunkX, chunkZ);
                 this.inFlight.incrementAndGet();
                 this.lastQueued = System.currentTimeMillis();
                 Task queued = task;
@@ -1481,6 +1717,7 @@ final class LodGenerator {
             }
             List<LodChunk> chunks = null;
             LodChunkBuilder builder = dimension.builder;
+            long started = System.nanoTime();
             try {
                 if (builder == null) {
                     // Given up on this dimension while the task waited
@@ -1496,6 +1733,8 @@ final class LodGenerator {
                 if (chunks != null) {
                     this.generated.addAndGet(chunks.size());
                     (task.savedAt != 0 ? this.builtSaved : task.features ? this.builtFeatures : this.builtTerrain).addAndGet(chunks.size());
+                    (task.savedAt != 0 ? this.costSaved : task.features ? this.costFeatures : this.costTerrain)
+                            .add(System.nanoTime() - started, chunks.size());
                 }
             } catch (Throwable t) {
                 if (!this.running) {

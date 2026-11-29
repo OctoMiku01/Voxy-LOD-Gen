@@ -104,9 +104,10 @@ created on first start:
 
 ## Commands
 
-- `/lodgen` (or `/lodgen status`) shows the progress and speed
+- `/lodgen` (or `/lodgen status`) shows the progress and speed, and roughly how long until terrain and details
+  reach the radius (from how long chunks took lately; the 3D map and the horizon are not included)
 - `/lodgen status all` (operators only) lists every player: whether they get LODs, how far, how far along they are,
-  and how much work they cause (chunks built for them and per second, their share, chunks they got)
+  how much work they cause (chunks built for them and per second, their share, chunks they got) and their time left
 - `/lodgen pause` / `/lodgen resume` pauses or resumes your own LODs (`/lodgen pause all` / `/lodgen resume all` for
   operators pauses or resumes for everyone; from the server console `/lodgen pause` does the same)
 - `/lodgen performance [very_low|low|balanced|fast|full|custom <threads>]` (operators only) shows or changes the CPU
