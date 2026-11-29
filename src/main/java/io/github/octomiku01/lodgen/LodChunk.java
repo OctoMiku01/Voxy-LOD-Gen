@@ -28,11 +28,15 @@ public final class LodChunk {
     final int x;
     final int z;
     private final int minSectionY;
-    private final LevelChunkSection[] sections;
-    private final @Nullable DataLayer[] skyLight;
-    private final @Nullable DataLayer[] blockLight;
+    /** Null for a LOD from the cache, which only has {@link #encoded}; see {@link #forEachSection} */
+    private final LevelChunkSection @Nullable [] sections;
+    private final @Nullable DataLayer @Nullable [] skyLight;
+    private final @Nullable DataLayer @Nullable [] blockLight;
+    private final @Nullable PalettedContainerFactory containers;
     private byte @Nullable [] encoded;
     private long contentHash;
+    /** For a LOD from the cache: whether it has features */
+    final boolean cachedWithFeatures;
 
     LodChunk(int x, int z, int minSectionY, LevelChunkSection[] sections, @Nullable DataLayer[] skyLight, @Nullable DataLayer[] blockLight) {
         this.x = x;
@@ -41,9 +45,32 @@ public final class LodChunk {
         this.sections = sections;
         this.skyLight = skyLight;
         this.blockLight = blockLight;
+        this.containers = null;
+        this.cachedWithFeatures = false;
+    }
+
+    private LodChunk(int x, int z, byte[] encoded, PalettedContainerFactory containers, boolean withFeatures) {
+        this.x = x;
+        this.z = z;
+        this.minSectionY = 0;
+        this.sections = null;
+        this.skyLight = null;
+        this.blockLight = null;
+        this.containers = containers;
+        this.encoded = encoded;
+        this.cachedWithFeatures = withFeatures;
+    }
+
+    /** A LOD read back from {@link LodCache}, as {@link #encoded()} gave it */
+    static LodChunk fromEncoded(int x, int z, byte[] encoded, PalettedContainerFactory containers, boolean withFeatures) {
+        return new LodChunk(x, z, encoded, containers, withFeatures);
     }
 
     public void forEachSection(SectionConsumer consumer) {
+        if (this.sections == null) {
+            decode(this.encoded, this.containers, consumer);
+            return;
+        }
         for (int i = 0; i < this.sections.length; i++) {
             consumer.accept(this.minSectionY + i, this.sections[i], this.skyLight[i], this.blockLight[i]);
         }

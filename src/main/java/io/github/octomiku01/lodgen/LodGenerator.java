@@ -15,6 +15,7 @@ import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Locale;
@@ -406,10 +407,15 @@ final class LodGenerator {
          * @param chunk what was delivered; null when it could not be built
          */
         void delivered(int index, Progress progress, @Nullable LodChunk chunk) {
+            this.delivered(index, progress, chunk, this.features);
+        }
+
+        /** @param features whether the chunk came with features, also for a terrain task the cache had them for */
+        void delivered(int index, Progress progress, @Nullable LodChunk chunk, boolean features) {
             if (this.savedAt != 0) {
                 progress.markSaved(this.chunkKey(index), this.savedAt, chunk == null ? 0 : chunk.contentHash());
             } else {
-                progress.markDone(this.chunkKey(index), this.features);
+                progress.markDone(this.chunkKey(index), features);
             }
         }
 
@@ -494,10 +500,15 @@ final class LodGenerator {
     private final AtomicLong builtTerrain = new AtomicLong();
     private final AtomicLong builtFeatures = new AtomicLong();
     private final AtomicLong builtSaved = new AtomicLong();
-    /** Worker time per chunk of the same three kinds, for the time left */
+    /** LODs not built but read from the cache, with or without features */
+    private final AtomicLong builtCached = new AtomicLong();
+    /** Worker time per chunk of the same kinds, for the time left */
     private final ChunkCost costTerrain = new ChunkCost();
     private final ChunkCost costFeatures = new ChunkCost();
     private final ChunkCost costSaved = new ChunkCost();
+    private final ChunkCost costCached = new ChunkCost();
+    /** Generated LODs kept for players who come later; null when it is off */
+    private final @Nullable LodCache cache;
     private final AtomicLong sent = new AtomicLong();
     private final AtomicInteger errors = new AtomicInteger();
     /** Workers wake the scheduler through this as soon as they finish a chunk */
@@ -535,6 +546,12 @@ final class LodGenerator {
             thread.setPriority(Thread.MIN_PRIORITY);
             return thread;
         });
+        // Only on a dedicated server: there players come and go, in single player the host's Voxy keeps everything
+        this.cache = !benchmark && server.isDedicatedServer() && config.cacheSize > 0 ? LodCache.open(server, config, config.cacheSize) : null;
+        if (this.cache != null) {
+            LodGen.LOGGER.info("Keeping generated LODs for later players, up to {} MB ({} MB now)", config.cacheSize,
+                    this.cache.bytes() / (1024 * 1024));
+        }
         this.scheduler = new Thread(this::schedulerLoop, "LodGen-Scheduler");
         this.scheduler.setDaemon(true);
         this.scheduler.start();
@@ -871,8 +888,8 @@ final class LodGenerator {
         StringBuilder text = new StringBuilder(this.paused || viewerPaused ? "[paused] " : this.throttled ? "[throttled, the server is busy] " : "");
         text.append(String.format("%.1f chunks/s, %d in progress, %d threads, %d player(s), %d sent over the network",
                 this.rate, this.inFlight.get(), this.threads(), current.size(), this.sent.get()));
-        text.append(String.format("; built since the start: %d (%d terrain only, %d with features, %d from the save)",
-                this.generated.get(), this.builtTerrain.get(), this.builtFeatures.get(), this.builtSaved.get()));
+        text.append(String.format("; built since the start: %d (%d terrain only, %d with features, %d from the save, %d from the cache)",
+                this.generated.get(), this.builtTerrain.get(), this.builtFeatures.get(), this.builtSaved.get(), this.builtCached.get()));
         if (viewer != null) {
             Dimension dimension = this.dimensions.get(viewer.level.dimension());
             if (dimension != null && dimension.builder == null) {
@@ -937,7 +954,12 @@ final class LodGenerator {
         text.append(LodChat.newLine()).append(LodChat.label("Built  ")).append(LodChat.value(this.generated.get()))
                 .append(LodChat.label(" (")).append(LodChat.value(this.builtTerrain.get())).append(LodChat.label(" terrain only"))
                 .append(LodChat.separator()).append(LodChat.value(this.builtFeatures.get())).append(LodChat.label(" with features"))
-                .append(LodChat.separator()).append(LodChat.value(this.builtSaved.get())).append(LodChat.label(" from the save)"));
+                .append(LodChat.separator()).append(LodChat.value(this.builtSaved.get())).append(LodChat.label(" from the save"))
+                .append(LodChat.separator()).append(LodChat.value(this.builtCached.get())).append(LodChat.label(" from the cache)"));
+        if (this.cache != null) {
+            text.append(LodChat.newLine()).append(LodChat.label("Cache  ")).append(LodChat.value(this.cache.bytes() / (1024 * 1024)))
+                    .append(LodChat.label(" of " + this.cache.maxBytes() / (1024 * 1024) + " MB"));
+        }
         if (viewer != null) {
             text.append(LodChat.newLine()).append(Component.literal(viewer.name).withStyle(ChatFormatting.AQUA))
                     .append(LodChat.label(" in ")).append(LodChat.value(viewer.level.dimension().identifier().toString()));
@@ -1081,6 +1103,9 @@ final class LodGenerator {
             Thread.currentThread().interrupt();
         }
         this.saveAll();
+        if (this.cache != null) {
+            this.cache.close();
+        }
     }
 
     private @Nullable Viewer viewerOf(UUID id) {
@@ -1157,6 +1182,9 @@ final class LodGenerator {
                 }
                 if (now - lastSave >= SAVE_INTERVAL_MILLIS) {
                     this.saveAll();
+                    if (this.cache != null) {
+                        this.cache.trim();
+                    }
                     lastSave = now;
                     if (this.config.sendSavedChunks) {
                         // Real chunks change when players build: walk again to send the ones saved since
@@ -1357,11 +1385,13 @@ final class LodGenerator {
         double features = this.costFeatures.seconds();
         // Reading a real chunk costs about as much as building terrain; until one was read, that is close enough
         double saved = this.costSaved.seconds() > 0 ? this.costSaved.seconds() : terrain;
+        // Until something came from the cache: reading one takes a few milliseconds
+        double cached = this.costCached.seconds() > 0 ? this.costCached.seconds() : 0.005;
         for (Map.Entry<Viewer, long[]> entry : work.entrySet()) {
             Viewer viewer = entry.getKey();
             long[] left = entry.getValue();
             Progress progress = progresses.get(viewer);
-            long chunks = left[0] + left[1] + left[2];
+            long chunks = left[0] + left[1] + left[2] + left[3];
             if (chunks == 0) {
                 progress.secondsLeft = 0;
                 continue;
@@ -1376,7 +1406,7 @@ final class LodGenerator {
             for (Map.Entry<Viewer, long[]> other : work.entrySet()) {
                 Viewer otherViewer = other.getKey();
                 long[] otherLeft = other.getValue();
-                if (otherViewer == viewer || otherLeft[0] + otherLeft[1] + otherLeft[2] == 0) {
+                if (otherViewer == viewer || otherLeft[0] + otherLeft[1] + otherLeft[2] + otherLeft[3] == 0) {
                     continue;
                 }
                 if (otherViewer.level != viewer.level) {
@@ -1387,7 +1417,7 @@ final class LodGenerator {
                     sharing += Math.clamp(distance / (2.0 * Math.max(1, viewer.radius)), 0, 1);
                 }
             }
-            double seconds = (left[0] * terrain + left[1] * features + left[2] * saved) * sharing / Math.max(1, this.threads());
+            double seconds = (left[0] * terrain + left[1] * features + left[2] * saved + left[3] * cached) * sharing / Math.max(1, this.threads());
             if (!viewer.host) {
                 seconds = Math.max(seconds, (double) chunks / this.config.maxChunksPerSecondPerPlayer);
             }
@@ -1396,7 +1426,8 @@ final class LodGenerator {
     }
 
     /**
-     * The chunks a player still needs up to the radius: {terrain only, with features, real ones from the save}. Only
+     * The chunks a player still needs up to the radius: {terrain only, with features, real ones from the save, in the
+     * cache}. Only
      * the rings their walks have not passed yet count. With a large radius only a grid of samples is looked at.
      *
      * @return null if their walk has not started or their dimension gets no LODs
@@ -1406,7 +1437,9 @@ final class LodGenerator {
         if (dimension == null || dimension.builder == null || progress.terrain.ring < 0) {
             return null;
         }
-        long[] left = new long[3];
+        long[] left = new long[4];
+        LodCache cache = this.cache;
+        ResourceKey<Level> key = viewer.level.dimension();
         int radius = viewer.radius;
         int featureRadius = this.featureRadius(viewer);
         boolean terrainFirst = this.config.terrainFirst;
@@ -1439,26 +1472,32 @@ final class LodGenerator {
                         && ChunkTrackingView.isWithinDistance(progress.centerX, progress.centerZ, progress.viewDistance, chunkX, chunkZ, false)) {
                     continue;
                 }
-                long key = pack(chunkX, chunkZ);
+                long chunkKey = pack(chunkX, chunkZ);
                 int savedAt = dimension.saved.savedAt(chunkX, chunkZ);
                 if (savedAt != 0) {
-                    if (terrain && this.config.sendSavedChunks && !progress.hasSaved(key, savedAt)) {
+                    if (terrain && this.config.sendSavedChunks && !progress.hasSaved(chunkKey, savedAt)) {
                         left[2] += weight;
                     }
-                } else if (terrainFirst) {
-                    // First the terrain, later the details replace it: both are work
-                    if (terrain && !progress.isDone(key, false)) {
-                        left[0] += weight;
+                    continue;
+                }
+                boolean cachedDetails = cache != null && cache.has(key, chunkX, chunkZ, true);
+                boolean cachedTerrain = cachedDetails || cache != null && cache.has(key, chunkX, chunkZ, false);
+                if (terrainFirst) {
+                    // First the terrain, later the details replace it: both are work. If the cache has the details,
+                    // the terrain step brings them already
+                    boolean terrainNeeded = terrain && !progress.isDone(chunkKey, false);
+                    if (terrainNeeded) {
+                        left[cachedTerrain ? 3 : 0] += weight;
                     }
-                    if (details && !progress.isDone(key, true)) {
-                        left[1] += weight;
+                    if (details && !progress.isDone(chunkKey, true) && !(cachedDetails && terrainNeeded)) {
+                        left[cachedDetails ? 3 : 1] += weight;
                     }
                 } else if (details) {
-                    if (!progress.isDone(key, true)) {
-                        left[1] += weight;
+                    if (!progress.isDone(chunkKey, true)) {
+                        left[cachedDetails ? 3 : 1] += weight;
                     }
-                } else if (!progress.isDone(key, false)) {
-                    left[0] += weight;
+                } else if (!progress.isDone(chunkKey, false)) {
+                    left[cachedTerrain ? 3 : 0] += weight;
                 }
             }
         }
@@ -1718,23 +1757,39 @@ final class LodGenerator {
             List<LodChunk> chunks = null;
             LodChunkBuilder builder = dimension.builder;
             long started = System.nanoTime();
+            // A terrain task the cache has with features delivers those: the player needs no details there later
+            boolean features = task.features;
+            boolean built = false;
             try {
                 if (builder == null) {
                     // Given up on this dimension while the task waited
                 } else if (task.savedAt != 0) {
                     LodChunk chunk = builder.fromSaved(new ChunkPos(task.minX, task.minZ));
                     chunks = chunk == null ? null : List.of(chunk);
+                } else if ((chunks = this.fromCache(dimension, task)) != null) {
+                    features = task.features || chunks.getFirst().cachedWithFeatures;
+                    // A tile's real chunks are not in it
+                    int read = 0;
+                    for (LodChunk chunk : chunks) {
+                        read += chunk == null ? 0 : 1;
+                    }
+                    this.generated.addAndGet(read);
+                    this.builtCached.addAndGet(read);
+                    this.costCached.add(System.nanoTime() - started, read);
                 } else {
                     chunks = task.features
                             ? builder.buildTile(task.minX, task.minZ, task.size, () -> !this.running)
                             : List.of(builder.build(new ChunkPos(task.minX, task.minZ)));
                     dimension.worked = true;
+                    built = true;
                 }
                 if (chunks != null) {
-                    this.generated.addAndGet(chunks.size());
-                    (task.savedAt != 0 ? this.builtSaved : task.features ? this.builtFeatures : this.builtTerrain).addAndGet(chunks.size());
-                    (task.savedAt != 0 ? this.costSaved : task.features ? this.costFeatures : this.costTerrain)
-                            .add(System.nanoTime() - started, chunks.size());
+                    if (task.savedAt != 0 || built) {
+                        this.generated.addAndGet(chunks.size());
+                        (task.savedAt != 0 ? this.builtSaved : task.features ? this.builtFeatures : this.builtTerrain).addAndGet(chunks.size());
+                        (task.savedAt != 0 ? this.costSaved : task.features ? this.costFeatures : this.costTerrain)
+                                .add(System.nanoTime() - started, chunks.size());
+                    }
                 }
             } catch (Throwable t) {
                 if (!this.running) {
@@ -1758,7 +1813,10 @@ final class LodGenerator {
             // Where the border is now, also if it moved while the task was being built
             BorderBounds border = BorderBounds.of(dimension.level, this.config);
             for (Recipient recipient : task.startDelivery()) {
-                this.deliver(task, chunks, recipient, border);
+                this.deliver(task, chunks, recipient, border, features);
+            }
+            if (built && chunks != null) {
+                this.keep(dimension, task, chunks);
             }
         } finally {
             this.inFlight.decrementAndGet();
@@ -1768,7 +1826,62 @@ final class LodGenerator {
         }
     }
 
-    private void deliver(Task task, @Nullable List<LodChunk> chunks, Recipient recipient, BorderBounds border) {
+    /**
+     * The task's LODs from the cache: a terrain task's chunk with features if the cache has them, terrain only
+     * otherwise; for a tile all its generated chunks with features, or null if one is missing (it is built anew then)
+     */
+    private @Nullable List<LodChunk> fromCache(Dimension dimension, Task task) {
+        LodCache cache = this.cache;
+        if (cache == null) {
+            return null;
+        }
+        ResourceKey<Level> key = dimension.level.dimension();
+        LodChunk[] chunks = new LodChunk[task.saved.length];
+        for (int index = 0; index < chunks.length; index++) {
+            int chunkX = task.minX + index / task.size;
+            int chunkZ = task.minZ + index % task.size;
+            if (task.saved[index]) {
+                continue;
+            }
+            if (!cache.has(key, chunkX, chunkZ, true) && (task.features || !cache.has(key, chunkX, chunkZ, false))) {
+                return null;
+            }
+        }
+        for (int index = 0; index < chunks.length; index++) {
+            if (task.saved[index]) {
+                continue;
+            }
+            int chunkX = task.minX + index / task.size;
+            int chunkZ = task.minZ + index % task.size;
+            byte[] data = cache.get(key, chunkX, chunkZ, true);
+            boolean withFeatures = data != null;
+            if (data == null && !task.features) {
+                data = cache.get(key, chunkX, chunkZ, false);
+            }
+            if (data == null) {
+                return null;
+            }
+            chunks[index] = LodChunk.fromEncoded(chunkX, chunkZ, data, dimension.level.palettedContainerFactory(), withFeatures);
+        }
+        return Arrays.asList(chunks);
+    }
+
+    /** Keeps what was built for players who come later */
+    private void keep(Dimension dimension, Task task, List<LodChunk> chunks) {
+        LodCache cache = this.cache;
+        if (cache == null) {
+            return;
+        }
+        ResourceKey<Level> key = dimension.level.dimension();
+        for (int index = 0; index < chunks.size() && index < task.saved.length; index++) {
+            LodChunk chunk = chunks.get(index);
+            if (!task.saved[index] && chunk != null) {
+                cache.put(key, chunk.x, chunk.z, task.features, chunk.encoded());
+            }
+        }
+    }
+
+    private void deliver(Task task, @Nullable List<LodChunk> chunks, Recipient recipient, BorderBounds border, boolean features) {
         for (int index = 0; index < task.saved.length; index++) {
             if (!task.neededBy(index, recipient.progress)) {
                 continue;
@@ -1796,7 +1909,7 @@ final class LodGenerator {
                     recipient.progress.rescan = true;
                     return;
                 }
-                task.delivered(index, recipient.progress, chunk);
+                task.delivered(index, recipient.progress, chunk, features);
                 recipient.load.delivered.incrementAndGet();
                 if (recipient.sink instanceof NetworkSink) {
                     this.sent.incrementAndGet();
