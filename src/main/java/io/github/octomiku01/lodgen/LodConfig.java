@@ -66,6 +66,9 @@ final class LodConfig {
     int maxChunksPerSecondPerPlayer = 20;
     /** The horizon per player that gets it over the network; a few dozen bytes per chunk, their client builds it */
     int maxHorizonChunksPerSecondPerPlayer = 500;
+    /** On a dedicated server, generated LODs are kept in the world (lodgen/cache) up to this many megabytes, so a
+     *  player who comes later to where others were gets them without building them again; 0 turns it off */
+    int cacheSize = 2048;
     /** Ask GitHub at each start whether a newer version exists */
     boolean checkForUpdates = true;
     /** Seconds after joining a world before the update message shows, so it comes after the messages of joining */
@@ -151,6 +154,7 @@ final class LodConfig {
         this.tileSize = Math.clamp(this.tileSize, 1, 32);
         this.maxChunksPerSecondPerPlayer = Math.max(1, this.maxChunksPerSecondPerPlayer);
         this.maxHorizonChunksPerSecondPerPlayer = Math.max(1, this.maxHorizonChunksPerSecondPerPlayer);
+        this.cacheSize = Math.max(0, this.cacheSize);
         this.updateMessageDelay = Math.clamp(this.updateMessageDelay, 0, 60);
     }
 }

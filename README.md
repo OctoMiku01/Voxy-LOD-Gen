@@ -99,6 +99,7 @@ created on first start:
 | `playerMapRadius` | -1 | `mapRadius` for players without operator rights; -1: the same for everyone, 0: their 3D map leads generation nowhere |
 | `maxChunksPerSecondPerPlayer` | 20 | Network limit per player |
 | `maxHorizonChunksPerSecondPerPlayer` | 500 | Network limit per player for the horizon, a few dozen bytes per chunk |
+| `cacheSize` | 2048 | Dedicated servers only: generated LODs are kept in the world (`lodgen/cache`) up to this many MB, so a player who comes later to where others were gets them without building them again (the regions used longest ago are deleted first; 0 turns it off). It starts again by itself when mods add or remove blocks or biomes, or `structures` or `keepUnderground` change |
 | `checkForUpdates` | true | Ask GitHub at each start whether a newer version exists and say so in chat |
 | `updateMessageDelay` | 10 | Seconds after joining a world before the update message shows |
 
