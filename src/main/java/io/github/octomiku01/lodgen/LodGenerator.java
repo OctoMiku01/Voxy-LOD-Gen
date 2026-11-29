@@ -25,6 +25,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.function.BooleanSupplier;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ThreadPoolExecutor;
@@ -1935,6 +1936,59 @@ final class LodGenerator {
             chunks[index] = LodChunk.fromEncoded(chunkX, chunkZ, data, dimension.level.palettedContainerFactory(), withFeatures);
         }
         return Arrays.asList(chunks);
+    }
+
+    /** Whether generated LODs are kept for later players, see {@link #pregenerate} */
+    boolean caches() {
+        return this.cache != null;
+    }
+
+    /** How large the cache may grow, in bytes; 0 without one */
+    long cacheMaxBytes() {
+        return this.cache == null ? 0 : this.cache.maxBytes();
+    }
+
+    /**
+     * For /lodgen pregen: builds what the cache lacks at this tile (with features) or chunk (terrain only) and keeps
+     * it there, so players get it read from disk when they come. Real chunks are left out, they come from the save.
+     *
+     * @param saved real chunks of the dimension, one per calling thread (they are not thread safe)
+     * @return how many LODs were built; 0 when the cache had all of them or nothing can be built there
+     */
+    int pregenerate(ServerLevel level, SavedChunks saved, int minX, int minZ, int size, boolean features, BooleanSupplier stopped) {
+        LodCache cache = this.cache;
+        if (cache == null || !this.running) {
+            return 0;
+        }
+        Dimension dimension = this.dimensions.computeIfAbsent(level.dimension(), key -> new Dimension(level));
+        LodChunkBuilder builder = dimension.builder;
+        if (builder == null) {
+            return 0;
+        }
+        ResourceKey<Level> key = level.dimension();
+        boolean[] savedFlags = new boolean[size * size];
+        boolean missing = false;
+        for (int index = 0; index < savedFlags.length; index++) {
+            int chunkX = minX + index / size;
+            int chunkZ = minZ + index % size;
+            savedFlags[index] = saved.exists(chunkX, chunkZ);
+            if (!savedFlags[index] && !cache.has(key, chunkX, chunkZ, true) && (features || !cache.has(key, chunkX, chunkZ, false))) {
+                missing = true;
+            }
+        }
+        if (!missing) {
+            return 0;
+        }
+        long started = System.nanoTime();
+        List<LodChunk> chunks = features
+                ? builder.buildTile(minX, minZ, size, () -> !this.running || stopped.getAsBoolean())
+                : List.of(builder.build(new ChunkPos(minX, minZ)));
+        dimension.worked = true;
+        this.generated.addAndGet(chunks.size());
+        (features ? this.builtFeatures : this.builtTerrain).addAndGet(chunks.size());
+        (features ? this.costFeatures : this.costTerrain).add(System.nanoTime() - started, chunks.size());
+        this.keep(dimension, new Task(minX, minZ, size, features, savedFlags, 0), chunks);
+        return chunks.size();
     }
 
     /** Keeps what was built for players who come later */

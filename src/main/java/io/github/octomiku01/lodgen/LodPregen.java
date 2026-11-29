@@ -11,18 +11,23 @@ import net.minecraft.network.chat.Component;
 import net.minecraft.server.MinecraftServer;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.ChunkPos;
+import net.minecraft.world.level.dimension.DimensionType;
+import net.minecraft.world.level.storage.LevelResource;
 import org.jetbrains.annotations.Nullable;
 
 /**
  * {@code /lodgen pregen [radius]}: prepares what the server keeps for all players around a place (where the command
  * runs, the world spawn from the console), so they see it at once when they come: first the structures for the 3D map,
- * then the horizon's samples. Real LODs are still generated around each player, as they are per player.
+ * then real LODs into the cache (on a dedicated server, up to the LOD radius: with features up to featureRadius, only
+ * terrain beyond), then the horizon's samples.
  * <p>
  * Runs on half of the generation's threads at the lowest priority and waits while the generation is paused or the
  * server is slow. Both results are kept in the world, so after a restart the same command goes on where it stopped.
  */
 final class LodPregen {
     private static final long REPORT_MILLIS = 30_000;
+    /** Roughly what a LOD takes in the cache, compressed */
+    private static final long BYTES_PER_LOD = 4096;
     private static volatile @Nullable LodPregen current;
 
     private final MinecraftServer server;
@@ -44,9 +49,14 @@ final class LodPregen {
     // The structure phase: regions still to do, nearest first; guarded by this
     private List<Long> regions = List.of();
     private int nextRegion;
-    // The horizon phase: a walk through square rings around the center; guarded by this
+    // The LOD and horizon phases: a walk through square rings around the center; guarded by this
     private int ring;
     private int ringIndex;
+    // The LOD phase: tiles with features still to do, nearest first; guarded by this
+    private List<Long> tiles = List.of();
+    private int nextTile;
+    /** When the current phase started, and how far it was then, for the time left */
+    private volatile long phaseStartedAt = System.currentTimeMillis();
 
     private LodPregen(CommandSourceStack source, LodGenerator generator, LodConfig config, int radius) {
         this.server = source.getServer();
@@ -72,8 +82,8 @@ final class LodPregen {
             return LodChat.error("Not running: LOD generation is turned off in the settings");
         }
         boolean structures = config.structures && config.mapStructures;
-        if (!structures && generator.horizon() == null) {
-            return LodChat.warning("Nothing to prepare: the horizon is off, and so are structures on the 3D map");
+        if (!structures && generator.horizon() == null && !generator.caches()) {
+            return LodChat.warning("Nothing to prepare: the horizon and the LOD cache are off, and so are structures on the 3D map");
         }
         synchronized (LodPregen.class) {
             if (current != null) {
@@ -82,9 +92,22 @@ final class LodPregen {
             LodPregen pregen = new LodPregen(source, generator, config, radius);
             current = pregen;
             new LodWorkerThread(pregen::run, "LodGen-Pregen").start();
+            List<String> parts = new ArrayList<>();
+            if (structures) {
+                parts.add("structures");
+            }
+            if (generator.caches()) {
+                parts.add("LODs up to " + Math.min(radius, config.radius) + " chunks");
+            }
+            if (generator.horizon() != null) {
+                parts.add("the horizon");
+            }
+            String what = String.join(", then ", parts);
+            if (!generator.caches()) {
+                what += " (real LODs need the LOD cache: a dedicated server with cacheSize above 0)";
+            }
             return LodChat.info(String.format("Preparing up to %d chunks around %d, %d in %s with %d threads: %s. Players see it at once when they come",
-                    radius, pregen.centerX * 16 + 8, pregen.centerZ * 16 + 8, pregen.level.dimension().identifier(), pregen.threads,
-                    structures && generator.horizon() != null ? "structures, then the horizon" : structures ? "structures" : "the horizon"));
+                    radius, pregen.centerX * 16 + 8, pregen.centerZ * 16 + 8, pregen.level.dimension().identifier(), pregen.threads, what));
         }
     }
 
@@ -113,7 +136,20 @@ final class LodPregen {
 
     private String progress() {
         long all = Math.max(1, this.total);
-        return String.format("%s %d / %d (%d%%)", this.phase, this.done.get(), this.total, this.done.get() * 100 / all);
+        long done = this.done.get();
+        String text = String.format("%s %d / %d (%d%%)", this.phase, done, this.total, done * 100 / all);
+        double seconds = (System.currentTimeMillis() - this.phaseStartedAt) / 1000.0;
+        if (done > 0 && seconds >= 30 && done < this.total) {
+            text += ", " + LodGenerator.timeLeft((this.total - done) * seconds / done) + " left";
+        }
+        return text;
+    }
+
+    private void startPhase(String phase, long total) {
+        this.phase = phase;
+        this.done.set(0);
+        this.total = total;
+        this.phaseStartedAt = System.currentTimeMillis();
     }
 
     private void run() {
@@ -122,13 +158,31 @@ final class LodPregen {
                 this.prepareRegions();
                 this.work(this::structureWorker);
             }
+            if (this.generator.caches() && this.running) {
+                int lodRadius = Math.min(this.radius, this.config.radius);
+                int featureRadius = Math.min(this.config.featureRadius, lodRadius);
+                this.prepareTiles(featureRadius);
+                synchronized (this) {
+                    this.ring = 0;
+                    this.ringIndex = 0;
+                }
+                int size = this.config.tileSize;
+                this.startPhase("LODs", (long) this.tiles.size() * size * size + this.countChunks(lodRadius) - this.countChunks(featureRadius));
+                // About 4 KiB a chunk: beyond the cache size, trimming would delete the first ones again
+                long needed = this.countChunks(lodRadius) * BYTES_PER_LOD;
+                if (needed > this.generator.cacheMaxBytes()) {
+                    this.report(LodChat.warning(String.format("These LODs take about %d MB, more than cacheSize (%d MB): the first ones will be "
+                            + "deleted again. Raise cacheSize or use a smaller radius", needed / (1024 * 1024), this.generator.cacheMaxBytes() / (1024 * 1024))));
+                }
+                this.work(() -> this.lodWorker(lodRadius, featureRadius, size));
+            }
             LodHorizon horizon = this.generator.horizon();
             if (horizon != null && this.running) {
-                this.phase = "horizon";
-                this.done.set(0);
-                this.total = this.countChunks();
-                this.ring = 0;
-                this.ringIndex = 0;
+                this.startPhase("horizon", this.countChunks(this.radius));
+                synchronized (this) {
+                    this.ring = 0;
+                    this.ringIndex = 0;
+                }
                 this.work(() -> this.horizonWorker(horizon));
             }
             long seconds = (System.currentTimeMillis() - this.startedAt) / 1000;
@@ -202,7 +256,67 @@ final class LodPregen {
             this.regions = todo;
             this.nextRegion = 0;
         }
-        this.total = todo.size();
+        this.startPhase("structures", todo.size());
+    }
+
+    /** The tiles with features that reach into featureRadius and the world border, nearest first */
+    private void prepareTiles(int featureRadius) {
+        int size = this.config.tileSize;
+        List<Long> todo = new ArrayList<>();
+        if (featureRadius > 0) {
+            int minTileX = Math.floorDiv(this.centerX - featureRadius, size);
+            int maxTileX = Math.floorDiv(this.centerX + featureRadius, size);
+            int minTileZ = Math.floorDiv(this.centerZ - featureRadius, size);
+            int maxTileZ = Math.floorDiv(this.centerZ + featureRadius, size);
+            for (int tx = minTileX; tx <= maxTileX; tx++) {
+                for (int tz = minTileZ; tz <= maxTileZ; tz++) {
+                    int minX = tx * size;
+                    int minZ = tz * size;
+                    if (nearestSquared(minX, minZ, size, this.centerX, this.centerZ) <= (long) featureRadius * featureRadius
+                            && this.border.contains(Math.clamp(this.centerX, minX, minX + size - 1), Math.clamp(this.centerZ, minZ, minZ + size - 1))) {
+                        todo.add(LodGenerator.pack(minX, minZ));
+                    }
+                }
+            }
+        }
+        todo.sort(Comparator.comparingLong(tile -> nearestSquared(ChunkPos.getX(tile), ChunkPos.getZ(tile), size, this.centerX, this.centerZ)));
+        synchronized (this) {
+            this.tiles = todo;
+            this.nextTile = 0;
+        }
+    }
+
+    /** The squared distance from the center to the nearest chunk of a square */
+    private static long nearestSquared(int minX, int minZ, int size, int centerX, int centerZ) {
+        long dx = Math.max(0, Math.max((long) minX - centerX, centerX - ((long) minX + size - 1)));
+        long dz = Math.max(0, Math.max((long) minZ - centerZ, centerZ - ((long) minZ + size - 1)));
+        return dx * dx + dz * dz;
+    }
+
+    private synchronized long nextTile() {
+        return this.nextTile < this.tiles.size() ? this.tiles.get(this.nextTile++) : Long.MIN_VALUE;
+    }
+
+    /** First the tiles with features nearest first, then terrain only from featureRadius out to lodRadius */
+    private void lodWorker(int lodRadius, int featureRadius, int size) {
+        SavedChunks saved = new SavedChunks(DimensionType.getStorageFolder(this.level.dimension(),
+                this.server.getWorldPath(LevelResource.ROOT)).resolve("region"));
+        while (this.mayGo()) {
+            long tile = this.nextTile();
+            if (tile == Long.MIN_VALUE) {
+                break;
+            }
+            this.generator.pregenerate(this.level, saved, ChunkPos.getX(tile), ChunkPos.getZ(tile), size, true, () -> !this.running);
+            this.done.addAndGet((long) size * size);
+        }
+        while (this.mayGo()) {
+            long chunk = this.nextChunk(lodRadius, featureRadius);
+            if (chunk == Long.MIN_VALUE) {
+                return;
+            }
+            this.generator.pregenerate(this.level, saved, ChunkPos.getX(chunk), ChunkPos.getZ(chunk), 1, false, () -> !this.running);
+            this.done.incrementAndGet();
+        }
     }
 
     /** Whether the region has a chunk within the radius: its nearest chunk to the center is */
@@ -235,7 +349,7 @@ final class LodPregen {
     private void horizonWorker(LodHorizon horizon) {
         LodHorizonSampler sampler = horizon.newSampler(this.level);
         while (this.mayGo()) {
-            long chunk = this.nextChunk();
+            long chunk = this.nextChunk(this.radius, -1);
             if (chunk == Long.MIN_VALUE) {
                 return;
             }
@@ -248,10 +362,15 @@ final class LodPregen {
         }
     }
 
-    /** The next chunk of the walk within the radius and the world border, nearest first; MIN_VALUE once done */
-    private synchronized long nextChunk() {
-        long radiusSquared = (long) this.radius * this.radius;
-        long reach = Math.min(this.radius, this.border.reach(this.centerX, this.centerZ));
+    /**
+     * The next chunk of the walk within the radius and the world border, nearest first; MIN_VALUE once done
+     *
+     * @param skipWithin chunks up to this distance are left out (-1 for none)
+     */
+    private synchronized long nextChunk(int radius, int skipWithin) {
+        long radiusSquared = (long) radius * radius;
+        long skipSquared = skipWithin < 0 ? -1 : (long) skipWithin * skipWithin;
+        long reach = Math.min(radius, this.border.reach(this.centerX, this.centerZ));
         while (this.ring <= reach) {
             int size = Math.max(1, 8 * this.ring);
             if (this.ringIndex >= size) {
@@ -274,22 +393,26 @@ final class LodPregen {
             }
             int x = this.centerX + dx;
             int z = this.centerZ + dz;
-            if ((long) dx * dx + (long) dz * dz <= radiusSquared && this.border.contains(x, z)) {
+            long distanceSquared = (long) dx * dx + (long) dz * dz;
+            if (distanceSquared <= radiusSquared && distanceSquared > skipSquared && this.border.contains(x, z)) {
                 return LodGenerator.pack(x, z);
             }
         }
         return Long.MIN_VALUE;
     }
 
-    /** How many chunks the walk goes through */
-    private long countChunks() {
+    /** How many chunks a walk up to this radius goes through */
+    private long countChunks(int radius) {
+        if (radius < 0) {
+            return 0;
+        }
         long count = 0;
-        for (int dx = -this.radius; dx <= this.radius; dx++) {
+        for (int dx = -radius; dx <= radius; dx++) {
             int x = this.centerX + dx;
             if (x < this.border.minX() || x > this.border.maxX()) {
                 continue;
             }
-            int half = (int) Math.floor(Math.sqrt((double) this.radius * this.radius - (double) dx * dx));
+            int half = (int) Math.floor(Math.sqrt((double) radius * radius - (double) dx * dx));
             int minZ = Math.max(this.centerZ - half, this.border.minZ());
             int maxZ = Math.min(this.centerZ + half, this.border.maxZ());
             count += Math.max(0, maxZ - minZ + 1);
