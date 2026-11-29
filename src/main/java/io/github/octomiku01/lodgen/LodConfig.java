@@ -68,7 +68,7 @@ final class LodConfig {
     int maxHorizonChunksPerSecondPerPlayer = 500;
     /** On a dedicated server, generated LODs are kept in the world (lodgen/cache) up to this many megabytes, so a
      *  player who comes later to where others were gets them without building them again; 0 turns it off */
-    int cacheSize = 2048;
+    int cacheSize = 5120;
     /** Ask GitHub at each start whether a newer version exists */
     boolean checkForUpdates = true;
     /** Seconds after joining a world before the update message shows, so it comes after the messages of joining */
