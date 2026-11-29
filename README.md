@@ -118,8 +118,10 @@ created on first start:
   is gone on joining, the server sends all LODs again, in every dimension
 - `/lodgen compare` compares the LODs around you with the real chunks there (for finding generation differences)
 - `/lodgen pregen [radius]` (operators only) prepares what the server keeps for everyone around where it runs (the
-  spawn from the console), up to `horizonRadius` or the given radius in chunks: the structures for the 3D map, then the
-  horizon's samples, so players see both at once when they come. Real LODs are still generated around each player.
+  spawn from the console), up to `horizonRadius` or the given radius in chunks: the structures for the 3D map, then on a
+  dedicated server real LODs into the cache (up to `radius` at most: with features up to `featureRadius`, terrain only
+  beyond; it warns when they would not fit into `cacheSize`), then the horizon's samples. Players get all of it at once
+  when they come, also if nobody was online while it ran.
   Uses half the generation's threads and waits while it is paused or the server is slow; `/lodgen pregen stop` stops
   it, running it again goes on from there
 - `/lodgen bench [radius]` (operators only) measures how fast this computer builds LODs with features around you, with
