@@ -8,6 +8,7 @@ import io.github.octomiku01.lodgen.LodGen;
 import io.github.octomiku01.lodgen.FarEntitiesPayload;
 import io.github.octomiku01.lodgen.LodChunkPayload;
 import io.github.octomiku01.lodgen.LodHorizonPayload;
+import io.github.octomiku01.lodgen.VoxyMarkerPayload;
 import io.github.octomiku01.lodgen.MapPlayersPayload;
 import io.github.octomiku01.lodgen.MapProgressPayload;
 import io.github.octomiku01.lodgen.MapStructuresPayload;
@@ -51,9 +52,13 @@ public class LodGenClient implements ClientModInitializer {
             ClientTickEvents.END_CLIENT_TICK.register(ClientLodReceiver::tick);
             ClientPlayNetworking.registerGlobalReceiver(LodHorizonPayload.TYPE, (payload, context) -> ClientHorizonReceiver.receive(payload, context.client()));
             ClientTickEvents.END_CLIENT_TICK.register(ClientHorizonReceiver::tick);
+            // Tells the server when Voxy's data for it was deleted, so it sends everything again
+            ClientPlayNetworking.registerGlobalReceiver(VoxyMarkerPayload.TYPE, (payload, context) -> VoxyMarker.receive(payload));
+            ClientTickEvents.END_CLIENT_TICK.register(VoxyMarker::tick);
             ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> {
                 ClientLodReceiver.clear();
                 ClientHorizonReceiver.clear();
+                VoxyMarker.clear();
                 FarEntities.reset();
                 MapPlayers.clear();
                 MapStructures.clear();
