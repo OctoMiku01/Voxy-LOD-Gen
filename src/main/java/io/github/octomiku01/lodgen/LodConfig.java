@@ -63,7 +63,7 @@ final class LodConfig {
     /** mapRadius for players without operator rights; -1: the same for everyone, 0: their 3D map leads nowhere */
     int playerMapRadius = -1;
     /** Per player that gets LODs over the network; about 20 KiB each before the connection compresses them */
-    int maxChunksPerSecondPerPlayer = 20;
+    int maxChunksPerSecondPerPlayer = 200;
     /** The horizon per player that gets it over the network; a few dozen bytes per chunk, their client builds it */
     int maxHorizonChunksPerSecondPerPlayer = 500;
     /** On a dedicated server, generated LODs are kept in the world (lodgen/cache) up to this many megabytes, so a
