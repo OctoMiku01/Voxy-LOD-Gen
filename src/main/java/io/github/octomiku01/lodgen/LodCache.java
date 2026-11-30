@@ -1,14 +1,19 @@
 package io.github.octomiku01.lodgen;
 
+import java.io.BufferedReader;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.io.InputStreamReader;
+import java.io.OutputStreamWriter;
+import java.io.Writer;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.NoSuchFileException;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.FileTime;
 import java.util.ArrayList;
@@ -18,9 +23,15 @@ import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.stream.Stream;
+import java.util.zip.GZIPInputStream;
+import java.util.zip.GZIPOutputStream;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
+import net.minecraft.core.Holder;
+import net.minecraft.core.IdMapper;
 import net.minecraft.core.Registry;
+import net.minecraft.core.RegistryAccess;
 import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.resources.Identifier;
@@ -32,6 +43,8 @@ import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.block.state.properties.Property;
+import net.minecraft.world.level.chunk.PalettedContainerFactory;
+import net.minecraft.world.level.chunk.Strategy;
 import net.minecraft.world.level.chunk.storage.RegionFile;
 import net.minecraft.world.level.chunk.storage.RegionFileVersion;
 import net.minecraft.world.level.chunk.storage.RegionStorageInfo;
@@ -43,17 +56,24 @@ import org.jetbrains.annotations.Nullable;
  * again. In region files like the game's own (lodgen/cache/&lt;dimension&gt;/terrain and details), compressed. When it
  * grows beyond its size, the regions used longest ago are deleted.
  * <p>
- * The LODs contain the numbers of block states and biomes, which change when mods add blocks or biomes: then the
- * whole cache is dropped, see {@link #fingerprint}. Real chunks are not kept here, they are read from the save.
+ * The LODs contain the numbers of block states and biomes. Those change when mods add blocks or biomes, and with some
+ * mod packs at every start. So each numbering the cache meets is kept by name (lodgen/cache/mappings), each LOD is
+ * marked with the numbering it was written with, and LODs of another one are translated when read, see
+ * {@link #factoryFor}. Real chunks are not kept here, they are read from the save.
  */
 final class LodCache {
     /** Raised when the LOD format changes: the cache is dropped and filled again */
-    private static final int FORMAT = 1;
+    private static final int FORMAT = 2;
     private static final int MAX_OPEN_FILES = 64;
     private static final int REGION_SHIFT = 5;
     /** Below this share of the size, trimming stops, so it does not run again after every few chunks */
     private static final double TRIM_TO = 0.9;
     private static final String FINGERPRINT_FILE = "fingerprint.txt";
+    /**
+     * Numberings kept by name, the ones used longest ago go first. With some mod packs every start brings a new one;
+     * LODs of a numbering that is gone are built again
+     */
+    private static final int MAX_MAPPINGS = 64;
 
     /** The world's name, for the game's region file code */
     private final String levelName;
@@ -68,21 +88,41 @@ final class LodCache {
     private final Map<ResourceKey<Level>, Long2ObjectOpenHashMap<long[]>> present = new HashMap<>();
     private final Map<ResourceKey<Level>, Path> dimensionFolders = new HashMap<>();
     private volatile long bytes;
+    /** The numbering of block states and biomes now, see {@link #mappingId}; written in front of each LOD */
+    private final long mapping;
+    private final @Nullable RegistryAccess registries;
+    /** For LODs of other numberings: what reads them, by numbering; empty if it is not known. Guarded by itself */
+    private final Map<Long, Optional<PalettedContainerFactory>> factories = new HashMap<>();
+    /** Block states and biomes now, by name; filled when an old numbering is first needed. Guarded by factories */
+    private @Nullable Map<String, BlockState> statesByName;
+    private @Nullable Map<String, Holder<Biome>> biomesByName;
 
+    /** For tests: LODs of other numberings cannot be read */
     LodCache(String levelName, Path folder, long maxBytes) {
+        this(levelName, folder, maxBytes, 0, null);
+    }
+
+    private LodCache(String levelName, Path folder, long maxBytes, long mapping, @Nullable RegistryAccess registries) {
         this.levelName = levelName;
         this.folder = folder;
         this.maxBytes = maxBytes;
+        this.mapping = mapping;
+        this.registries = registries;
+    }
+
+    /** A LOD as read from the cache, with the numbering it was written with */
+    record Entry(long mapping, byte[] data) {
     }
 
     /**
-     * Opens the cache of this world, and drops it first if it was made with other blocks, biomes or settings
+     * Opens the cache of this world, and drops it first if it was made with other settings. Keeps the numbering of
+     * block states and biomes now by name, so LODs written with it can be read with any later one
      *
      * @param megabytes how large it may grow
      */
     static LodCache open(MinecraftServer server, LodConfig config, int megabytes) {
         Path folder = server.getWorldPath(LevelResource.ROOT).resolve("lodgen").resolve("cache");
-        String fingerprint = fingerprint(server, config);
+        String fingerprint = fingerprint(config);
         Path file = folder.resolve(FINGERPRINT_FILE);
         try {
             String old = Files.exists(file) ? Files.readString(file, StandardCharsets.UTF_8) : null;
@@ -97,36 +137,201 @@ final class LodCache {
         } catch (IOException e) {
             LodGen.LOGGER.error("Could not prepare the LOD cache in {}", folder, e);
         }
-        LodCache cache = new LodCache(server.getWorldData().getLevelName(), folder, (long) megabytes * 1024 * 1024);
+        Registry<Biome> biomes = server.registryAccess().lookupOrThrow(Registries.BIOME);
+        List<String> stateNames = stateNames();
+        List<String> biomeNames = biomeNames(biomes);
+        long mapping = mappingId(stateNames, biomeNames);
+        Path mappingFile = mappingFile(folder, mapping);
+        if (!Files.exists(mappingFile)) {
+            try {
+                Files.createDirectories(mappingFile.getParent());
+                boolean others;
+                try (Stream<Path> files = Files.list(mappingFile.getParent())) {
+                    others = files.findAny().isPresent();
+                }
+                writeMapping(mappingFile, stateNames, biomeNames);
+                if (others) {
+                    LodGen.LOGGER.info("Block states or biomes are numbered differently than before (mods added some, or number them anew at "
+                            + "every start): LODs from the cache are translated when read");
+                }
+            } catch (IOException e) {
+                LodGen.LOGGER.error("Could not write {}", mappingFile, e);
+            }
+        }
+        touch(mappingFile);
+        deleteOldMappings(mappingFile.getParent());
+        LodCache cache = new LodCache(server.getWorldData().getLevelName(), folder, (long) megabytes * 1024 * 1024, mapping, server.registryAccess());
         cache.bytes = cache.size();
         return cache;
     }
 
-    /**
-     * What the cached LODs depend on: the numbers of block states and biomes in them, and the settings that change
-     * what they contain. Block states by their names as the save uses them, not by toString: some mods give a block
-     * or a property value no toString of its own, and then it differs at every start
-     */
-    private static String fingerprint(MinecraftServer server, LodConfig config) {
-        long blocks = 1;
+    /** Block states in the order of their numbers, by the names the save uses (block id and properties) */
+    private static List<String> stateNames() {
+        List<String> names = new ArrayList<>(Block.BLOCK_STATE_REGISTRY.size());
         for (BlockState state : Block.BLOCK_STATE_REGISTRY) {
-            Identifier block = BuiltInRegistries.BLOCK.getKey(state.getBlock());
-            blocks = blocks * 31 + block.toString().hashCode();
-            for (Property<?> property : state.getProperties()) {
-                blocks = blocks * 31 + property.getName().hashCode();
-                blocks = blocks * 31 + valueName(state, property).hashCode();
-            }
+            names.add(stateName(state));
         }
-        Registry<Biome> registry = server.registryAccess().lookupOrThrow(Registries.BIOME);
-        long biomes = 1;
+        return names;
+    }
+
+    /** Not toString: some mods give a block or a property value no toString of its own, and then it differs at every start */
+    private static String stateName(BlockState state) {
+        StringBuilder name = new StringBuilder(BuiltInRegistries.BLOCK.getKey(state.getBlock()).toString());
+        char separator = '[';
+        for (Property<?> property : state.getProperties()) {
+            name.append(separator).append(property.getName()).append('=').append(valueName(state, property));
+            separator = ',';
+        }
+        return separator == ',' ? name.append(']').toString() : name.toString();
+    }
+
+    private static List<String> biomeNames(Registry<Biome> registry) {
+        List<String> names = new ArrayList<>(registry.size());
         for (int id = 0; id < registry.size(); id++) {
             Biome biome = registry.byId(id);
             Identifier key = biome == null ? null : registry.getKey(biome);
-            biomes = biomes * 31 + (key == null ? 0 : key.toString().hashCode());
+            names.add(key == null ? "" : key.toString());
         }
-        return "format=" + FORMAT + "\nblockStates=" + Block.BLOCK_STATE_REGISTRY.size() + ":" + Long.toHexString(blocks)
-                + "\nbiomes=" + registry.size() + ":" + Long.toHexString(biomes)
-                + "\nstructures=" + config.structures + "\nkeepUnderground=" + config.keepUnderground + "\n";
+        return names;
+    }
+
+    /** Stands for a numbering: the same names in the same order give the same number */
+    private static long mappingId(List<String> stateNames, List<String> biomeNames) {
+        long hash = 1125899906842597L;
+        for (String name : stateNames) {
+            hash = hash * 31 + name.hashCode();
+        }
+        hash = hash * 31 + stateNames.size();
+        for (String name : biomeNames) {
+            hash = hash * 31 + name.hashCode();
+        }
+        return hash * 31 + biomeNames.size();
+    }
+
+    private static Path mappingFile(Path folder, long mapping) {
+        return folder.resolve("mappings").resolve(Long.toHexString(mapping) + ".txt.gz");
+    }
+
+    // The number of block states, their names, the number of biomes, their names: a line each
+    private static void writeMapping(Path file, List<String> stateNames, List<String> biomeNames) throws IOException {
+        Path temporary = file.resolveSibling(file.getFileName() + ".tmp");
+        try (Writer out = new OutputStreamWriter(new GZIPOutputStream(Files.newOutputStream(temporary)), StandardCharsets.UTF_8)) {
+            out.write(stateNames.size() + "\n");
+            for (String name : stateNames) {
+                out.write(name + "\n");
+            }
+            out.write(biomeNames.size() + "\n");
+            for (String name : biomeNames) {
+                out.write(name + "\n");
+            }
+        }
+        Files.move(temporary, file, StandardCopyOption.REPLACE_EXISTING);
+    }
+
+    /** When a numbering was last used decides which ones {@link #deleteOldMappings} keeps */
+    private static void touch(Path file) {
+        try {
+            Files.setLastModifiedTime(file, FileTime.fromMillis(System.currentTimeMillis()));
+        } catch (IOException e) {
+            // Not there, or in use: it is only for deleting old ones
+        }
+    }
+
+    private static void deleteOldMappings(Path folder) {
+        try (Stream<Path> files = Files.list(folder)) {
+            List<Path> mappings = files.filter(path -> path.getFileName().toString().endsWith(".txt.gz"))
+                    .sorted(Comparator.comparing(LodCache::modifiedAt).reversed()).toList();
+            for (int i = MAX_MAPPINGS; i < mappings.size(); i++) {
+                Files.deleteIfExists(mappings.get(i));
+            }
+        } catch (IOException e) {
+            LodGen.LOGGER.warn("Could not clean up {}: {}", folder, e.toString());
+        }
+    }
+
+    /** The numbering LODs written now are marked with */
+    long mapping() {
+        return this.mapping;
+    }
+
+    /**
+     * What reads LODs written with another numbering: their numbers stand for the block states and biomes of now with
+     * the same names (air and the default biome for those that are gone). LodChunk then writes them anew
+     *
+     * @return null if that numbering is not known (its file is gone): the LOD is built again then
+     */
+    @Nullable PalettedContainerFactory factoryFor(long mapping, PalettedContainerFactory now) {
+        synchronized (this.factories) {
+            Optional<PalettedContainerFactory> known = this.factories.get(mapping);
+            if (known == null) {
+                known = Optional.ofNullable(this.loadFactory(mapping, now));
+                this.factories.put(mapping, known);
+            }
+            return known.orElse(null);
+        }
+    }
+
+    private @Nullable PalettedContainerFactory loadFactory(long mapping, PalettedContainerFactory now) {
+        if (this.registries == null) {
+            return null;
+        }
+        Path file = mappingFile(this.folder, mapping);
+        if (!Files.exists(file)) {
+            return null;
+        }
+        touch(file);
+        if (this.statesByName == null) {
+            Map<String, BlockState> states = new HashMap<>();
+            for (BlockState state : Block.BLOCK_STATE_REGISTRY) {
+                states.put(stateName(state), state);
+            }
+            Registry<Biome> registry = this.registries.lookupOrThrow(Registries.BIOME);
+            Map<String, Holder<Biome>> biomes = new HashMap<>();
+            for (int id = 0; id < registry.size(); id++) {
+                Biome biome = registry.byId(id);
+                Identifier key = biome == null ? null : registry.getKey(biome);
+                if (key != null) {
+                    biomes.put(key.toString(), registry.wrapAsHolder(biome));
+                }
+            }
+            this.statesByName = states;
+            this.biomesByName = biomes;
+        }
+        try (BufferedReader in = new BufferedReader(new InputStreamReader(new GZIPInputStream(Files.newInputStream(file)), StandardCharsets.UTF_8))) {
+            int stateCount = Integer.parseInt(in.readLine().trim());
+            IdMapper<BlockState> states = new IdMapper<>(stateCount);
+            int missing = 0;
+            for (int id = 0; id < stateCount; id++) {
+                BlockState state = this.statesByName.get(in.readLine());
+                if (state == null) {
+                    state = now.defaultBlockState();
+                    missing++;
+                }
+                states.addMapping(state, id);
+            }
+            int biomeCount = Integer.parseInt(in.readLine().trim());
+            IdMapper<Holder<Biome>> biomes = new IdMapper<>(biomeCount);
+            for (int id = 0; id < biomeCount; id++) {
+                Holder<Biome> biome = this.biomesByName.get(in.readLine());
+                biomes.addMapping(biome != null ? biome : now.defaultBiome(), id);
+            }
+            if (missing > 0) {
+                LodGen.LOGGER.info("{} block states of LODs in the cache are gone, they show as air", missing);
+            }
+            return new PalettedContainerFactory(Strategy.createForBlockStates(states), now.defaultBlockState(), now.blockStatesContainerCodec(),
+                    Strategy.createForBiomes(biomes), now.defaultBiome(), now.biomeContainerCodec());
+        } catch (IOException | RuntimeException e) {
+            LodGen.LOGGER.warn("Could not read {}, those LODs are built again: {}", file, e.toString());
+            return null;
+        }
+    }
+
+    /**
+     * The settings that change what the cached LODs contain; the numbering of block states and biomes is not part of
+     * it, LODs of another numbering are translated, see {@link #factoryFor}
+     */
+    private static String fingerprint(LodConfig config) {
+        return "format=" + FORMAT + "\nstructures=" + config.structures + "\nkeepUnderground=" + config.keepUnderground + "\n";
     }
 
     private static <T extends Comparable<T>> String valueName(BlockState state, Property<T> property) {
@@ -159,8 +364,8 @@ final class LodCache {
         return (bits[index >> 6] & 1L << (index & 63)) != 0;
     }
 
-    /** @return the LOD as {@link LodChunk#encoded()} gave it, or null if the cache does not have it */
-    synchronized byte @Nullable [] get(ResourceKey<Level> dimension, int chunkX, int chunkZ, boolean features) {
+    /** @return the LOD as {@link LodChunk#encoded()} gave it, with its numbering; null if the cache does not have it */
+    synchronized @Nullable Entry get(ResourceKey<Level> dimension, int chunkX, int chunkZ, boolean features) {
         if (!this.has(dimension, chunkX, chunkZ, features)) {
             return null;
         }
@@ -168,7 +373,7 @@ final class LodCache {
         try {
             RegionFile region = this.region(dimension, path);
             try (DataInputStream in = region.getChunkDataInputStream(new ChunkPos(chunkX, chunkZ))) {
-                return in == null ? null : in.readAllBytes();
+                return in == null ? null : new Entry(in.readLong(), in.readAllBytes());
             }
         } catch (IOException | RuntimeException e) {
             LodGen.LOGGER.warn("Could not read the LOD of chunk {}, {} from the cache: {}", chunkX, chunkZ, e.toString());
@@ -185,6 +390,7 @@ final class LodCache {
             long[] bits = this.presentIn(dimension, chunkX, chunkZ, features);
             RegionFile region = this.region(dimension, path);
             try (DataOutputStream out = region.getChunkDataOutputStream(pos)) {
+                out.writeLong(this.mapping);
                 out.write(data);
             }
             int index = indexInRegion(chunkX, chunkZ);

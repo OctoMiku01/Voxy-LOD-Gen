@@ -3,9 +3,14 @@ package io.github.octomiku01.lodgen;
 import io.netty.buffer.Unpooled;
 import java.util.Arrays;
 import java.util.zip.CRC32C;
+import net.minecraft.core.Holder;
 import net.minecraft.network.FriendlyByteBuf;
+import net.minecraft.world.level.biome.Biome;
+import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.DataLayer;
 import net.minecraft.world.level.chunk.LevelChunkSection;
+import net.minecraft.world.level.chunk.PalettedContainer;
+import net.minecraft.world.level.chunk.PalettedContainerRO;
 import net.minecraft.world.level.chunk.PalettedContainerFactory;
 import org.jetbrains.annotations.Nullable;
 
@@ -39,6 +44,11 @@ public final class LodChunk {
     final boolean cachedWithFeatures;
 
     LodChunk(int x, int z, int minSectionY, LevelChunkSection[] sections, @Nullable DataLayer[] skyLight, @Nullable DataLayer[] blockLight) {
+        this(x, z, minSectionY, sections, skyLight, blockLight, false);
+    }
+
+    private LodChunk(int x, int z, int minSectionY, LevelChunkSection[] sections, @Nullable DataLayer[] skyLight, @Nullable DataLayer[] blockLight,
+            boolean cachedWithFeatures) {
         this.x = x;
         this.z = z;
         this.minSectionY = minSectionY;
@@ -46,7 +56,47 @@ public final class LodChunk {
         this.skyLight = skyLight;
         this.blockLight = blockLight;
         this.containers = null;
-        this.cachedWithFeatures = false;
+        this.cachedWithFeatures = cachedWithFeatures;
+    }
+
+    /**
+     * A LOD read back from {@link LodCache} that was written with another numbering of block states and biomes: read
+     * with that one ({@code from}, see {@link LodCache#factoryFor}) and copied into sections of the numbering now
+     */
+    static LodChunk translated(int x, int z, byte[] encoded, PalettedContainerFactory from, PalettedContainerFactory now, boolean withFeatures) {
+        FriendlyByteBuf buf = new FriendlyByteBuf(Unpooled.wrappedBuffer(encoded));
+        int minSectionY = buf.readVarInt();
+        int count = buf.readVarInt();
+        LevelChunkSection[] sections = new LevelChunkSection[count];
+        DataLayer[] skyLight = new DataLayer[count];
+        DataLayer[] blockLight = new DataLayer[count];
+        for (int i = 0; i < count; i++) {
+            LevelChunkSection old = new LevelChunkSection(from);
+            old.read(buf);
+            skyLight[i] = readLight(buf);
+            blockLight[i] = readLight(buf);
+            PalettedContainer<BlockState> states = now.createForBlockStates();
+            PalettedContainer<BlockState> oldStates = old.getStates();
+            for (int y = 0; y < 16; y++) {
+                for (int z1 = 0; z1 < 16; z1++) {
+                    for (int x1 = 0; x1 < 16; x1++) {
+                        states.set(x1, y, z1, oldStates.get(x1, y, z1));
+                    }
+                }
+            }
+            PalettedContainer<Holder<Biome>> biomes = now.createForBiomes();
+            PalettedContainerRO<Holder<Biome>> oldBiomes = old.getBiomes();
+            for (int y = 0; y < 4; y++) {
+                for (int z1 = 0; z1 < 4; z1++) {
+                    for (int x1 = 0; x1 < 4; x1++) {
+                        biomes.set(x1, y, z1, oldBiomes.get(x1, y, z1));
+                    }
+                }
+            }
+            sections[i] = new LevelChunkSection(states, biomes);
+            sections[i].recalcBlockCounts();
+        }
+        return new LodChunk(x, z, minSectionY, sections, skyLight, blockLight, withFeatures);
     }
 
     private LodChunk(int x, int z, byte[] encoded, PalettedContainerFactory containers, boolean withFeatures) {
