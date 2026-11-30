@@ -47,6 +47,7 @@ import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.util.Mth;
 import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.Level;
+import net.minecraft.world.level.chunk.PalettedContainerFactory;
 import net.minecraft.world.level.dimension.DimensionType;
 import net.minecraft.world.level.storage.LevelResource;
 import org.jetbrains.annotations.Nullable;
@@ -1925,15 +1926,26 @@ final class LodGenerator {
             }
             int chunkX = task.minX + index / task.size;
             int chunkZ = task.minZ + index % task.size;
-            byte[] data = cache.get(key, chunkX, chunkZ, true);
-            boolean withFeatures = data != null;
-            if (data == null && !task.features) {
-                data = cache.get(key, chunkX, chunkZ, false);
+            LodCache.Entry entry = cache.get(key, chunkX, chunkZ, true);
+            boolean withFeatures = entry != null;
+            if (entry == null && !task.features) {
+                entry = cache.get(key, chunkX, chunkZ, false);
             }
-            if (data == null) {
+            if (entry == null) {
                 return null;
             }
-            chunks[index] = LodChunk.fromEncoded(chunkX, chunkZ, data, dimension.level.palettedContainerFactory(), withFeatures);
+            PalettedContainerFactory now = dimension.level.palettedContainerFactory();
+            if (entry.mapping() == cache.mapping()) {
+                chunks[index] = LodChunk.fromEncoded(chunkX, chunkZ, entry.data(), now, withFeatures);
+            } else {
+                // Written while block states or biomes were numbered differently: translated, and kept again like that
+                PalettedContainerFactory from = cache.factoryFor(entry.mapping(), now);
+                if (from == null) {
+                    return null;
+                }
+                chunks[index] = LodChunk.translated(chunkX, chunkZ, entry.data(), from, now, withFeatures);
+                cache.put(key, chunkX, chunkZ, withFeatures, chunks[index].encoded());
+            }
         }
         return Arrays.asList(chunks);
     }
