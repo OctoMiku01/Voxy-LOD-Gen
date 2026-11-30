@@ -21,6 +21,7 @@ import java.util.Map;
 import java.util.stream.Stream;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
 import net.minecraft.core.Registry;
+import net.minecraft.core.registries.BuiltInRegistries;
 import net.minecraft.core.registries.Registries;
 import net.minecraft.resources.Identifier;
 import net.minecraft.resources.ResourceKey;
@@ -30,6 +31,7 @@ import net.minecraft.world.level.Level;
 import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.block.state.properties.Property;
 import net.minecraft.world.level.chunk.storage.RegionFile;
 import net.minecraft.world.level.chunk.storage.RegionFileVersion;
 import net.minecraft.world.level.chunk.storage.RegionStorageInfo;
@@ -86,7 +88,7 @@ final class LodCache {
             String old = Files.exists(file) ? Files.readString(file, StandardCharsets.UTF_8) : null;
             if (!fingerprint.equals(old)) {
                 if (old != null) {
-                    LodGen.LOGGER.info("The LOD cache was made with other blocks, biomes or settings: starting it again");
+                    LodGen.LOGGER.info("The LOD cache was made with other {}: starting it again", changed(old, fingerprint));
                 }
                 deleteContents(folder);
                 Files.createDirectories(folder);
@@ -102,12 +104,18 @@ final class LodCache {
 
     /**
      * What the cached LODs depend on: the numbers of block states and biomes in them, and the settings that change
-     * what they contain
+     * what they contain. Block states by their names as the save uses them, not by toString: some mods give a block
+     * or a property value no toString of its own, and then it differs at every start
      */
     private static String fingerprint(MinecraftServer server, LodConfig config) {
         long blocks = 1;
         for (BlockState state : Block.BLOCK_STATE_REGISTRY) {
-            blocks = blocks * 31 + state.toString().hashCode();
+            Identifier block = BuiltInRegistries.BLOCK.getKey(state.getBlock());
+            blocks = blocks * 31 + block.toString().hashCode();
+            for (Property<?> property : state.getProperties()) {
+                blocks = blocks * 31 + property.getName().hashCode();
+                blocks = blocks * 31 + valueName(state, property).hashCode();
+            }
         }
         Registry<Biome> registry = server.registryAccess().lookupOrThrow(Registries.BIOME);
         long biomes = 1;
@@ -119,6 +127,29 @@ final class LodCache {
         return "format=" + FORMAT + "\nblockStates=" + Block.BLOCK_STATE_REGISTRY.size() + ":" + Long.toHexString(blocks)
                 + "\nbiomes=" + registry.size() + ":" + Long.toHexString(biomes)
                 + "\nstructures=" + config.structures + "\nkeepUnderground=" + config.keepUnderground + "\n";
+    }
+
+    private static <T extends Comparable<T>> String valueName(BlockState state, Property<T> property) {
+        return property.getName(state.getValue(property));
+    }
+
+    /** Which lines of two fingerprints differ, for the log: "blockStates, biomes" or the like */
+    private static String changed(String old, String now) {
+        Map<String, String> before = new LinkedHashMap<>();
+        for (String line : old.split("\n")) {
+            int equals = line.indexOf('=');
+            if (equals > 0) {
+                before.put(line.substring(0, equals), line.substring(equals + 1));
+            }
+        }
+        List<String> differ = new ArrayList<>();
+        for (String line : now.split("\n")) {
+            int equals = line.indexOf('=');
+            if (equals > 0 && !line.substring(equals + 1).equals(before.get(line.substring(0, equals)))) {
+                differ.add(line.substring(0, equals) + " (" + before.get(line.substring(0, equals)) + " -> " + line.substring(equals + 1) + ")");
+            }
+        }
+        return differ.isEmpty() ? "settings" : String.join(", ", differ);
     }
 
     /** Whether the cache has this chunk's LOD, with features or as terrain only; does not read the LOD itself */
