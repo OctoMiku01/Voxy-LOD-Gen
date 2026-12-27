@@ -565,8 +565,8 @@ final class LodGenerator {
             LodGen.LOGGER.info("Players without operator rights get LODs up to {} chunks away, the 3D map up to {}", config.radiusFor(false),
                     config.mapRadiusFor(false));
         }
-        // Players with a smaller radius get the horizon from where their LODs end
-        this.horizon = !benchmark && config.horizonRadius > config.radiusFor(false) ? new LodHorizon(this, config) : null;
+        // Fast coarse horizon fills the distant terrain immediately (and previews inside radius while real LODs build)
+        this.horizon = !benchmark && config.horizonRadius > 0 ? new LodHorizon(this, config) : null;
         this.structureScan = config.structures && config.mapStructures ? new StructureScan(this, config) : null;
     }
 
@@ -650,7 +650,7 @@ final class LodGenerator {
                 if (viewer.level.dimensionType().hasCeiling()) {
                     continue;
                 }
-                if (viewer.host || viewer.player != null && ServerPlayNetworking.canSend(viewer.player, LodHorizonPayload.TYPE)) {
+                if (viewer.host || viewer.player != null && ServerPlayNetworking.canSend(viewer.player, LodCoarseHorizonPayload.TYPE)) {
                     if (!this.pausedPlayers.contains(viewer.id)) {
                         targets.add(horizonTarget(viewer));
                     }
@@ -667,7 +667,7 @@ final class LodGenerator {
     /** Whether this player gets the horizon */
     private boolean getsHorizon(Viewer viewer) {
         return this.horizon != null && !viewer.level.dimensionType().hasCeiling()
-                && (viewer.host || viewer.player != null && ServerPlayNetworking.canSend(viewer.player, LodHorizonPayload.TYPE));
+                && (viewer.host || viewer.player != null && ServerPlayNetworking.canSend(viewer.player, LodCoarseHorizonPayload.TYPE));
     }
 
     /**

@@ -7,6 +7,7 @@ import com.mojang.renderpearl.api.device.GpuDevice;
 import io.github.octomiku01.lodgen.LodGen;
 import io.github.octomiku01.lodgen.FarEntitiesPayload;
 import io.github.octomiku01.lodgen.LodChunkPayload;
+import io.github.octomiku01.lodgen.LodCoarseHorizonPayload;
 import io.github.octomiku01.lodgen.LodHorizonPayload;
 import io.github.octomiku01.lodgen.VoxyMarkerPayload;
 import io.github.octomiku01.lodgen.MapPlayersPayload;
@@ -51,6 +52,7 @@ public class LodGenClient implements ClientModInitializer {
             ClientPlayNetworking.registerGlobalReceiver(LodChunkPayload.TYPE, (payload, context) -> ClientLodReceiver.receive(payload, context.client()));
             ClientTickEvents.END_CLIENT_TICK.register(ClientLodReceiver::tick);
             ClientPlayNetworking.registerGlobalReceiver(LodHorizonPayload.TYPE, (payload, context) -> ClientHorizonReceiver.receive(payload, context.client()));
+            ClientPlayNetworking.registerGlobalReceiver(LodCoarseHorizonPayload.TYPE, (payload, context) -> ClientHorizonReceiver.receiveCoarse(payload, context.client()));
             ClientTickEvents.END_CLIENT_TICK.register(ClientHorizonReceiver::tick);
             // Tells the server when Voxy's data for it was deleted, so it sends everything again
             ClientPlayNetworking.registerGlobalReceiver(VoxyMarkerPayload.TYPE, (payload, context) -> VoxyMarker.receive(payload));
