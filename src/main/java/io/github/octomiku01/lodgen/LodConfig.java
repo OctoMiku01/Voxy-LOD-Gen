@@ -23,10 +23,9 @@ final class LodConfig {
     volatile int threads = LodPerformance.BALANCED.threads();
     /** Worker threads with the CUSTOM performance while the game is paused (single player menu): it needs no CPU time then */
     volatile int threadsWhilePaused = LodPerformance.BALANCED.threadsWhilePaused();
-    /** Beyond the radius, up to this distance (in chunks), rough LODs show the horizon: only the height and the
-     *  biome of the ground, far cheaper than real ones. Other players with this mod get it too (see
-     *  maxHorizonChunksPerSecondPerPlayer); 0 turns it off */
-    int horizonRadius = 0;
+    /** Up to this distance (in chunks), fast coarse LODs (L4..L1) fill the horizon straight from world noise while
+     *  real LODs refine nearby chunks; 0 turns it off */
+    int horizonRadius = 512;
     /** While the server's ticks take longer than this (milliseconds, 50 is the budget of a tick), only one worker
      *  runs; 0 turns this off */
     int tickTimeLimit = 45;
@@ -143,7 +142,7 @@ final class LodConfig {
         }
         this.radius = Math.max(1, this.radius);
         this.tickTimeLimit = Math.max(0, this.tickTimeLimit);
-        this.horizonRadius = Math.clamp(this.horizonRadius, 0, 2048);
+        this.horizonRadius = Math.clamp(this.horizonRadius, 0, 4096);
         this.threads = Math.max(1, this.threads);
         this.threadsWhilePaused = Math.max(1, this.threadsWhilePaused);
         this.viewDistanceMargin = Math.max(0, this.viewDistanceMargin);

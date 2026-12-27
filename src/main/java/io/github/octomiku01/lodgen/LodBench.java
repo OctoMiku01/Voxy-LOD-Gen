@@ -110,6 +110,82 @@ final class LodBench {
         }, "LodGen-Bench").start();
     }
 
+    /** Benchmarks the fast coarse horizon sampler (L4..L1) and checks accuracy against vanilla getBaseHeight */
+    static void runHorizonSelfTest(MinecraftServer server, LodConfig config) {
+        ServerLevel level = server.overworld();
+        int threads = config.workerThreads();
+        ChunkCache<Integer> cache = new ChunkCache<>(65536);
+        LodHorizonSampler.Estimate estimate = new LodHorizonSampler.Estimate();
+
+        LodHorizonSampler probe = new LodHorizonSampler(level, cache, estimate);
+        long maxErr = 0;
+        long sumErr = 0;
+        int samples = 64;
+        long tExact0 = System.nanoTime();
+        int[] fastH = new int[samples];
+        for (int i = 0; i < samples; i++) {
+            int x = (i * 97 - 3000) * 4;
+            int z = ((i * 53) % 64 - 32) * 16;
+            fastH[i] = probe.sampleGrid(x, z, 4, 1).heights()[0];
+        }
+        double fastMs = (System.nanoTime() - tExact0) / 1e6;
+        long tVan0 = System.nanoTime();
+        for (int i = 0; i < samples; i++) {
+            int x = (i * 97 - 3000) * 4;
+            int z = ((i * 53) % 64 - 32) * 16;
+            int van = level.getChunkSource().getGenerator().getBaseHeight(x + 2, z + 2,
+                    net.minecraft.world.level.levelgen.Heightmap.Types.OCEAN_FLOOR_WG, level, level.getChunkSource().randomState());
+            int err = Math.abs(fastH[i] - van);
+            sumErr += err;
+            maxErr = Math.max(maxErr, err);
+        }
+        double vanMs = (System.nanoTime() - tVan0) / 1e6;
+        LodGen.LOGGER.info("Horizon accuracy ({} points): avg error {} blocks, max error {} blocks; 3D fast {} ms vs vanilla {} ms ({}x)",
+                samples, String.format(Locale.ROOT, "%.2f", (double) sumErr / samples), maxErr,
+                String.format(Locale.ROOT, "%.1f", fastMs), String.format(Locale.ROOT, "%.1f", vanMs),
+                String.format(Locale.ROOT, "%.1f", vanMs / Math.max(0.01, fastMs)));
+
+        for (int i = 0; i < 128; i++) {
+            probe.sampleGrid(i * 16, i * 16, 4, 1);
+        }
+        ExecutorService workers = Executors.newFixedThreadPool(threads);
+        try {
+            int[] levels = {4, 3, 2, 1};
+            int[] counts = {256, 256, 256, 256};
+            for (int k = 0; k < levels.length; k++) {
+                int lvl = levels[k];
+                int step = 1 << lvl;
+                int shift = lvl + 5;
+                int count = counts[k];
+                long chunksPerSec = (1L << (lvl + 1)) * (1L << (lvl + 1));
+                long start = System.nanoTime();
+                List<Future<Integer>> futures = new ArrayList<>(count);
+                ThreadLocal<LodHorizonSampler> tl = ThreadLocal.withInitial(() -> new LodHorizonSampler(level, cache, estimate));
+                int side = (int) Math.sqrt(count);
+                for (int sx = -side / 2; sx < side / 2; sx++) {
+                    for (int sz = -side / 2; sz < side / 2; sz++) {
+                        int ox = sx << shift;
+                        int oz = sz << shift;
+                        futures.add(workers.submit(() -> tl.get().sampleGrid(ox, oz, step, 32).heights()[0]));
+                    }
+                }
+                for (Future<Integer> f : futures) {
+                    f.get();
+                }
+                double sec = (System.nanoTime() - start) / 1e9;
+                long totalChunks = count * chunksPerSec;
+                LodGen.LOGGER.info("Horizon bench L{} ({} sections = {} chunks): {} s -> {} chunks/s ({} sections/s, {} threads)",
+                        lvl, count, totalChunks, String.format(Locale.ROOT, "%.2f", sec),
+                        String.format(Locale.ROOT, "%.0f", totalChunks / sec),
+                        String.format(Locale.ROOT, "%.1f", count / sec), threads);
+            }
+        } catch (Throwable t) {
+            LodGen.LOGGER.error("Horizon benchmark failed", t);
+        } finally {
+            workers.shutdownNow();
+        }
+    }
+
     /** Where the file is; clicking copies its full path, to find it or attach it to a bug report */
     private static Component saved(Path shown, Path file) {
         String path = file.toAbsolutePath().toString();
