@@ -37,6 +37,7 @@ public class LodGen implements ModInitializer {
         PayloadTypeRegistry.clientboundPlay().register(LodChunkPayload.TYPE, LodChunkPayload.CODEC);
         PayloadTypeRegistry.clientboundPlay().register(LodHorizonPayload.TYPE, LodHorizonPayload.CODEC);
         PayloadTypeRegistry.clientboundPlay().register(LodCoarseHorizonPayload.TYPE, LodCoarseHorizonPayload.CODEC);
+        PayloadTypeRegistry.clientboundPlay().register(HorizonStylesPayload.TYPE, HorizonStylesPayload.CODEC);
         PayloadTypeRegistry.clientboundPlay().register(FarEntitiesPayload.TYPE, FarEntitiesPayload.CODEC);
         PayloadTypeRegistry.clientboundPlay().register(MapPlayersPayload.TYPE, MapPlayersPayload.CODEC);
         PayloadTypeRegistry.clientboundPlay().register(MapPlayersPayload.TYPE_FACING, MapPlayersPayload.CODEC_FACING);
@@ -86,6 +87,7 @@ public class LodGen implements ModInitializer {
                 generator.stop();
                 generator = null;
             }
+            HorizonStyles.clearServer();
             StructureMarkers.stop();
             farPlayers = null;
         });

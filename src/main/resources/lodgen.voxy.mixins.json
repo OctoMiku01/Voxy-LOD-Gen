@@ -5,12 +5,14 @@
 	"compatibilityLevel": "JAVA_25",
 	"client": [
 		"EntityRenderDispatcherMixin",
+		"ModelFactoryMixin",
 		"NodeManagerMixin",
 		"RenderPipelineFactoryMixin",
 		"SectionCullMixin",
 		"VoxyClientMixin",
 		"VoxyRenderSystemMixin",
-		"WorldSectionMixin"
+		"WorldSectionMixin",
+		"WorldUpdaterMixin"
 	],
 	"injectors": {
 		"defaultRequire": 0

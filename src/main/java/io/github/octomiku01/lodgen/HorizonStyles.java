@@ -1,0 +1,911 @@
+package io.github.octomiku01.lodgen;
+
+import com.google.gson.JsonArray;
+import com.google.gson.JsonElement;
+import com.google.gson.JsonObject;
+import com.mojang.serialization.JsonOps;
+import java.util.ArrayList;
+import java.util.Comparator;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import net.minecraft.core.BlockPos;
+import net.minecraft.core.Holder;
+import net.minecraft.core.HolderSet;
+import net.minecraft.core.Registry;
+import net.minecraft.core.RegistryAccess;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.core.registries.Registries;
+import net.minecraft.resources.Identifier;
+import net.minecraft.resources.RegistryOps;
+import net.minecraft.resources.ResourceKey;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.tags.BiomeTags;
+import net.minecraft.tags.BlockTags;
+import net.minecraft.tags.TagKey;
+import net.minecraft.util.RandomSource;
+import net.minecraft.world.level.Level;
+import net.minecraft.world.level.biome.Biome;
+import net.minecraft.world.level.biome.Biomes;
+import net.minecraft.world.level.block.Block;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.chunk.ChunkGenerator;
+import net.minecraft.world.level.levelgen.NoiseBasedChunkGenerator;
+import net.minecraft.world.level.levelgen.NoiseGeneratorSettings;
+import net.minecraft.world.level.levelgen.NoiseSettings;
+import net.minecraft.world.level.levelgen.SurfaceRules;
+import net.minecraft.world.level.levelgen.feature.ConfiguredFeature;
+import net.minecraft.world.level.levelgen.feature.HugeFungusConfiguration;
+import net.minecraft.world.level.levelgen.feature.WeightedPlacedFeature;
+import net.minecraft.world.level.levelgen.feature.configurations.FeatureConfiguration;
+import net.minecraft.world.level.levelgen.feature.configurations.HugeMushroomFeatureConfiguration;
+import net.minecraft.world.level.levelgen.feature.configurations.RandomBooleanFeatureConfiguration;
+import net.minecraft.world.level.levelgen.feature.configurations.RandomFeatureConfiguration;
+import net.minecraft.world.level.levelgen.feature.configurations.TreeConfiguration;
+import net.minecraft.world.level.levelgen.feature.foliageplacers.AcaciaFoliagePlacer;
+import net.minecraft.world.level.levelgen.feature.foliageplacers.CherryFoliagePlacer;
+import net.minecraft.world.level.levelgen.feature.foliageplacers.DarkOakFoliagePlacer;
+import net.minecraft.world.level.levelgen.feature.foliageplacers.FoliagePlacer;
+import net.minecraft.world.level.levelgen.feature.foliageplacers.MegaJungleFoliagePlacer;
+import net.minecraft.world.level.levelgen.feature.foliageplacers.MegaPineFoliagePlacer;
+import net.minecraft.world.level.levelgen.feature.foliageplacers.PineFoliagePlacer;
+import net.minecraft.world.level.levelgen.feature.foliageplacers.RandomSpreadFoliagePlacer;
+import net.minecraft.world.level.levelgen.feature.foliageplacers.SpruceFoliagePlacer;
+import net.minecraft.world.level.levelgen.feature.stateproviders.BlockStateProvider;
+import net.minecraft.world.level.levelgen.placement.PlacedFeature;
+import net.minecraft.world.level.levelgen.placement.PlacementModifier;
+import org.jetbrains.annotations.Nullable;
+
+/**
+ * Analyses a dimension's world generator once at startup to build a compact per-biome visual profile (surface blocks
+ * across elevation/underwater/snow states + dominant tree/fungus blocks, shape and density).
+ * <p>
+ * Runs strictly on the server using the dimension's real {@link SurfaceRules.RuleSource} and {@link Biome} generation
+ * settings, so modded biomes and custom dimensions (Terralith, Tectonic, Biomes O' Plenty, The Aether, etc.) render
+ * accurately in the fast coarse horizon without per-column overhead or leaking the world seed.
+ */
+public final class HorizonStyles {
+    public static final byte MODE_NORMAL = 0;
+    public static final byte MODE_FLOATING = 1;
+    public static final byte MODE_CEILING = 2;
+
+    public static final byte TREE_NONE = 0;
+    public static final byte TREE_BLOB = 1;
+    public static final byte TREE_CONE = 2;
+    public static final byte TREE_TALL = 3;
+    public static final byte TREE_FLAT = 4;
+    public static final byte TREE_BROAD = 5;
+    public static final byte TREE_FUNGUS = 6;
+
+    public static final int FLAG_BADLANDS = 1;
+    public static final int FLAG_SNOWY = 2;
+    public static final int FLAG_FROZEN_WATER = 4;
+
+    public static final int NO_HIGH_BAND = Integer.MAX_VALUE;
+
+    private static final Map<ResourceKey<Level>, DimensionStyles> SERVER_CACHE = new ConcurrentHashMap<>();
+    private static final Map<ResourceKey<Level>, DimensionStyles> CLIENT_CACHE = new ConcurrentHashMap<>();
+
+    private HorizonStyles() {
+    }
+
+    public record BiomeStyle(
+            BlockState topBlock,
+            BlockState highTopBlock,
+            int highElevationY,
+            BlockState fillerBlock,
+            BlockState underwaterBlock,
+            BlockState deepBlock,
+            BlockState trunkBlock,
+            BlockState leavesBlock,
+            byte treeShape,
+            int treeDensity,
+            int treeHeight,
+            byte flags) {
+        public boolean badlands() {
+            return (this.flags & FLAG_BADLANDS) != 0;
+        }
+
+        public boolean snowy() {
+            return (this.flags & FLAG_SNOWY) != 0;
+        }
+
+        public boolean frozenWater() {
+            return (this.flags & FLAG_FROZEN_WATER) != 0;
+        }
+    }
+
+    public record DimensionStyles(
+            ResourceKey<Level> dimension,
+            byte mode,
+            BlockState defaultBlock,
+            BlockState defaultFluid,
+            int seaLevel,
+            Map<Holder<Biome>, BiomeStyle> biomes) {
+        public @Nullable BiomeStyle styleFor(Holder<Biome> biome) {
+            return this.biomes.get(biome);
+        }
+    }
+
+    public static DimensionStyles of(ServerLevel level) {
+        return SERVER_CACHE.computeIfAbsent(level.dimension(), k -> analyze(level));
+    }
+
+    public static void clearServer() {
+        SERVER_CACHE.clear();
+    }
+
+    public static void putClient(DimensionStyles styles) {
+        CLIENT_CACHE.put(styles.dimension(), styles);
+    }
+
+    public static @Nullable DimensionStyles clientOf(ResourceKey<Level> dimension) {
+        return CLIENT_CACHE.get(dimension);
+    }
+
+    public static void clearClient() {
+        CLIENT_CACHE.clear();
+    }
+
+    public static byte detectMode(ServerLevel level) {
+        if (level.dimensionType().hasCeiling()) {
+            return MODE_CEILING;
+        }
+        int sea = level.getSeaLevel();
+        int minY = level.getMinY();
+        ChunkGenerator generator = level.getChunkSource().getGenerator();
+        if (generator instanceof NoiseBasedChunkGenerator noiseGen) {
+            NoiseGeneratorSettings settings = noiseGen.generatorSettings().value();
+            sea = settings.seaLevel();
+            minY = settings.noiseSettings().clampToHeightAccessor(level).minY();
+        }
+        if (level.dimension().equals(Level.END) || sea <= minY) {
+            return MODE_FLOATING;
+        }
+        return MODE_NORMAL;
+    }
+
+    private static DimensionStyles analyze(ServerLevel level) {
+        long t0 = System.nanoTime();
+        byte mode = detectMode(level);
+        ChunkGenerator generator = level.getChunkSource().getGenerator();
+        BlockState defaultBlock = mode == MODE_FLOATING ? Blocks.END_STONE.defaultBlockState()
+                : mode == MODE_CEILING ? Blocks.NETHERRACK.defaultBlockState()
+                : Blocks.STONE.defaultBlockState();
+        BlockState defaultFluid = mode == MODE_CEILING ? Blocks.LAVA.defaultBlockState()
+                : mode == MODE_FLOATING ? Blocks.AIR.defaultBlockState()
+                : Blocks.WATER.defaultBlockState();
+        int seaLevel = level.getSeaLevel();
+        int minY = level.getMinY();
+        int maxY = level.getMaxY();
+
+        RegistryAccess registries = level.registryAccess();
+        RegistryOps<JsonElement> jsonOps = registries.createSerializationContext(JsonOps.INSTANCE);
+        @Nullable JsonObject surfaceRuleJson = null;
+
+        if (generator instanceof NoiseBasedChunkGenerator noiseGen) {
+            NoiseGeneratorSettings settings = noiseGen.generatorSettings().value();
+            NoiseSettings ns = settings.noiseSettings().clampToHeightAccessor(level);
+            defaultBlock = settings.defaultBlock();
+            defaultFluid = settings.defaultFluid();
+            seaLevel = settings.seaLevel();
+            minY = ns.minY();
+            maxY = ns.minY() + ns.height() - 1;
+            try {
+                JsonElement encoded = SurfaceRules.RuleSource.CODEC.encodeStart(jsonOps, settings.surfaceRule()).result().orElse(null);
+                if (encoded != null && encoded.isJsonObject()) {
+                    surfaceRuleJson = encoded.getAsJsonObject();
+                }
+            } catch (RuntimeException e) {
+                LodGen.LOGGER.debug("Could not serialize surface rules for {}: {}", level.dimension().identifier(), e.toString());
+            }
+        }
+
+        Registry<Biome> biomeRegistry = registries.lookupOrThrow(Registries.BIOME);
+        RandomSource random = RandomSource.create(0x5EED10D0L);
+        Map<Holder<Biome>, BiomeStyle> map = new HashMap<>();
+        boolean loggedFailure = false;
+        for (Holder.Reference<Biome> holder : biomeRegistry.listElements().toList()) {
+            try {
+                BiomeStyle style = analyzeBiome(holder, mode, defaultBlock, seaLevel, minY, maxY, surfaceRuleJson, jsonOps, random);
+                map.put(holder, style);
+            } catch (RuntimeException e) {
+                if (!loggedFailure) {
+                    loggedFailure = true;
+                    LodGen.LOGGER.warn("Fallback horizon style for biome {} in {}: {}",
+                            holder.key().identifier(), level.dimension().identifier(), e.toString());
+                }
+                map.put(holder, fallbackStyle(holder, mode, defaultBlock, seaLevel));
+            }
+        }
+
+        double ms = (System.nanoTime() - t0) / 1e6;
+        LodGen.LOGGER.info("Horizon styles for {} (mode={}, {} biomes) analysed in {} ms",
+                level.dimension().identifier(), modeName(mode), map.size(), String.format(Locale.ROOT, "%.1f", ms));
+        return new DimensionStyles(level.dimension(), mode, defaultBlock, defaultFluid, seaLevel, Map.copyOf(map));
+    }
+
+    private static String modeName(byte mode) {
+        return switch (mode) {
+            case MODE_FLOATING -> "floating";
+            case MODE_CEILING -> "ceiling";
+            default -> "normal";
+        };
+    }
+
+    private static BiomeStyle analyzeBiome(
+            Holder<Biome> biome,
+            byte mode,
+            BlockState defaultBlock,
+            int seaLevel,
+            int minY,
+            int maxY,
+            @Nullable JsonObject ruleJson,
+            RegistryOps<JsonElement> jsonOps,
+            RandomSource random) {
+        int normalY = mode == MODE_CEILING ? Math.min(maxY - 8, Math.max(minY + 16, seaLevel + 6))
+                : mode == MODE_FLOATING ? Math.min(maxY - 16, Math.max(minY + 48, 64))
+                : Math.min(maxY - 16, Math.max(minY + 16, seaLevel + 8));
+        int midHighY = Math.min(maxY - 8, normalY + 44);
+        int highY = Math.min(maxY - 8, normalY + 88);
+        int underwaterY = Math.max(minY + 8, seaLevel - 8);
+
+        boolean snowy = mode == MODE_NORMAL && biome.value().coldEnoughToSnow(new BlockPos(0, Math.max(normalY, seaLevel), 0), seaLevel);
+        boolean highSnowy = mode == MODE_NORMAL && biome.value().coldEnoughToSnow(new BlockPos(0, highY, 0), seaLevel);
+        boolean frozenWater = mode == MODE_NORMAL && biome.value().coldEnoughToSnow(new BlockPos(0, seaLevel, 0), seaLevel);
+
+        EvalResult topRes = evalRuleJson(ruleJson, biome, normalY, 1, 32, false, snowy, seaLevel, minY, maxY, 0);
+        EvalResult fillerRes = evalRuleJson(ruleJson, biome, normalY - 2, 3, 30, false, snowy, seaLevel, minY, maxY, 0);
+        EvalResult midHighRes = evalRuleJson(ruleJson, biome, midHighY, 1, 32, false, highSnowy, seaLevel, minY, maxY, 0);
+        EvalResult highRes = evalRuleJson(ruleJson, biome, highY, 1, 32, false, highSnowy, seaLevel, minY, maxY, 0);
+        EvalResult waterRes = mode == MODE_NORMAL
+                ? evalRuleJson(ruleJson, biome, underwaterY, 1, 32, true, frozenWater, seaLevel, minY, maxY, 0)
+                : EvalResult.NONE;
+
+        boolean badlands = topRes.badlands || fillerRes.badlands || highRes.badlands || biome.is(BiomeTags.IS_BADLANDS);
+
+        BlockState top = pickBlock(topRes.state, fallbackTop(biome, mode, defaultBlock, snowy));
+        BlockState filler = pickBlock(fillerRes.state, fallbackFiller(biome, mode, defaultBlock, top));
+        BlockState underwater = pickBlock(waterRes.state, fallbackUnderwater(biome, defaultBlock));
+        BlockState deep = defaultBlock;
+
+        BlockState highTop = top;
+        int highElevationY = NO_HIGH_BAND;
+        BlockState midState = pickBlock(midHighRes.state, null);
+        BlockState highState = pickBlock(highRes.state, null);
+        if (midState != null && midState != top) {
+            highTop = midState;
+            highElevationY = midHighY;
+        } else if (highState != null && highState != top) {
+            highTop = highState;
+            highElevationY = highY;
+        } else if (mode == MODE_NORMAL && !snowy && highSnowy && biome.is(BiomeTags.IS_MOUNTAIN)) {
+            highTop = Blocks.SNOW_BLOCK.defaultBlockState();
+            highElevationY = highY;
+        }
+
+        if (snowy && top.is(Blocks.GRASS_BLOCK) && !biome.is(BiomeTags.IS_TAIGA)) {
+            top = Blocks.SNOW_BLOCK.defaultBlockState();
+        }
+
+        TreeInfo tree = analyzeTrees(biome, jsonOps, random);
+
+        int flags = 0;
+        if (badlands) {
+            flags |= FLAG_BADLANDS;
+        }
+        if (snowy) {
+            flags |= FLAG_SNOWY;
+        }
+        if (frozenWater) {
+            flags |= FLAG_FROZEN_WATER;
+        }
+
+        return new BiomeStyle(
+                top, highTop, highElevationY, filler, underwater, deep,
+                tree.trunk, tree.leaves, tree.shape, tree.density, tree.height, (byte) flags);
+    }
+
+    private static BiomeStyle fallbackStyle(Holder<Biome> biome, byte mode, BlockState defaultBlock, int seaLevel) {
+        boolean snowy = mode == MODE_NORMAL && biome.value().coldEnoughToSnow(new BlockPos(0, Math.max(seaLevel + 8, seaLevel), 0), seaLevel);
+        boolean frozenWater = mode == MODE_NORMAL && biome.value().coldEnoughToSnow(new BlockPos(0, seaLevel, 0), seaLevel);
+        BlockState top = fallbackTop(biome, mode, defaultBlock, snowy);
+        BlockState filler = fallbackFiller(biome, mode, defaultBlock, top);
+        BlockState underwater = fallbackUnderwater(biome, defaultBlock);
+        int flags = 0;
+        if (biome.is(BiomeTags.IS_BADLANDS)) {
+            flags |= FLAG_BADLANDS;
+        }
+        if (snowy) {
+            flags |= FLAG_SNOWY;
+        }
+        if (frozenWater) {
+            flags |= FLAG_FROZEN_WATER;
+        }
+        return new BiomeStyle(
+                top, top, NO_HIGH_BAND, filler, underwater, defaultBlock,
+                Blocks.AIR.defaultBlockState(), Blocks.AIR.defaultBlockState(), TREE_NONE, 0, 0, (byte) flags);
+    }
+
+    private static BlockState pickBlock(@Nullable BlockState candidate, @Nullable BlockState fallback) {
+        if (candidate != null && !candidate.isAir()) {
+            return candidate;
+        }
+        return fallback;
+    }
+
+    private static BlockState fallbackTop(Holder<Biome> biome, byte mode, BlockState defaultBlock, boolean snowy) {
+        if (mode == MODE_FLOATING) {
+            return defaultBlock;
+        }
+        if (mode == MODE_CEILING) {
+            if (biome.is(Biomes.CRIMSON_FOREST)) {
+                return Blocks.CRIMSON_NYLIUM.defaultBlockState();
+            }
+            if (biome.is(Biomes.WARPED_FOREST)) {
+                return Blocks.WARPED_NYLIUM.defaultBlockState();
+            }
+            if (biome.is(Biomes.SOUL_SAND_VALLEY)) {
+                return Blocks.SOUL_SAND.defaultBlockState();
+            }
+            if (biome.is(Biomes.BASALT_DELTAS)) {
+                return Blocks.BASALT.defaultBlockState();
+            }
+            return defaultBlock;
+        }
+        if (biome.is(BiomeTags.IS_BADLANDS)) {
+            return Blocks.RED_SAND.defaultBlockState();
+        }
+        if (biome.is(Biomes.DESERT) || biome.is(BiomeTags.IS_BEACH) && !snowy) {
+            return Blocks.SAND.defaultBlockState();
+        }
+        if (snowy) {
+            return Blocks.SNOW_BLOCK.defaultBlockState();
+        }
+        if (biome.is(Biomes.MUSHROOM_FIELDS)) {
+            return Blocks.MYCELIUM.defaultBlockState();
+        }
+        return Blocks.GRASS_BLOCK.defaultBlockState();
+    }
+
+    private static BlockState fallbackFiller(Holder<Biome> biome, byte mode, BlockState defaultBlock, BlockState top) {
+        if (mode != MODE_NORMAL) {
+            return defaultBlock;
+        }
+        if (top.is(Blocks.SAND)) {
+            return Blocks.SANDSTONE.defaultBlockState();
+        }
+        if (top.is(Blocks.RED_SAND) || biome.is(BiomeTags.IS_BADLANDS)) {
+            return Blocks.TERRACOTTA.defaultBlockState();
+        }
+        if (top.is(Blocks.GRASS_BLOCK) || top.is(Blocks.MYCELIUM) || top.is(Blocks.PODZOL) || top.is(Blocks.SNOW_BLOCK)) {
+            return Blocks.DIRT.defaultBlockState();
+        }
+        return top;
+    }
+
+    private static BlockState fallbackUnderwater(Holder<Biome> biome, BlockState defaultBlock) {
+        if (biome.is(BiomeTags.IS_DEEP_OCEAN)) {
+            return Blocks.GRAVEL.defaultBlockState();
+        }
+        if (biome.is(Biomes.SWAMP) || biome.is(Biomes.MANGROVE_SWAMP)) {
+            return Blocks.CLAY.defaultBlockState();
+        }
+        return biome.is(BiomeTags.IS_OCEAN) || biome.is(BiomeTags.IS_RIVER) || biome.is(BiomeTags.IS_BEACH)
+                ? Blocks.SAND.defaultBlockState()
+                : defaultBlock;
+    }
+
+    // ---- SurfaceRules JSON evaluator (supports Vanilla + TerraBlender + modded rules without AW) ----
+
+    private record EvalResult(@Nullable BlockState state, boolean badlands) {
+        static final EvalResult NONE = new EvalResult(null, false);
+        static final EvalResult BANDS = new EvalResult(Blocks.TERRACOTTA.defaultBlockState(), true);
+    }
+
+    private static EvalResult evalRuleJson(
+            @Nullable JsonObject obj,
+            Holder<Biome> biome,
+            int y,
+            int depthAbove,
+            int depthBelow,
+            boolean underwater,
+            boolean cold,
+            int seaLevel,
+            int minY,
+            int maxY,
+            int depth) {
+        if (obj == null || depth > 32) {
+            return EvalResult.NONE;
+        }
+        String type = str(obj, "type");
+        if (type == null) {
+            return EvalResult.NONE;
+        }
+        return switch (type) {
+            case "minecraft:block" -> {
+                BlockState state = parseBlockState(obj.get("result_state"));
+                yield state != null ? new EvalResult(state, false) : EvalResult.NONE;
+            }
+            case "minecraft:bandlands" -> EvalResult.BANDS;
+            case "minecraft:sequence" -> {
+                JsonElement seq = obj.get("sequence");
+                if (seq != null && seq.isJsonArray()) {
+                    for (JsonElement child : seq.getAsJsonArray()) {
+                        if (child.isJsonObject()) {
+                            EvalResult res = evalRuleJson(child.getAsJsonObject(), biome, y, depthAbove, depthBelow, underwater, cold, seaLevel, minY, maxY, depth + 1);
+                            if (res.state != null || res.badlands) {
+                                yield res;
+                            }
+                        }
+                    }
+                }
+                yield EvalResult.NONE;
+            }
+            case "minecraft:condition" -> {
+                JsonElement cond = obj.get("if_true");
+                JsonElement thenRun = obj.get("then_run");
+                if (cond != null && cond.isJsonObject() && thenRun != null && thenRun.isJsonObject()
+                        && evalConditionJson(cond.getAsJsonObject(), biome, y, depthAbove, depthBelow, underwater, cold, seaLevel, minY, maxY, 0)) {
+                    yield evalRuleJson(thenRun.getAsJsonObject(), biome, y, depthAbove, depthBelow, underwater, cold, seaLevel, minY, maxY, depth + 1);
+                }
+                yield EvalResult.NONE;
+            }
+            default -> {
+                // TerraBlender merged rules & similar composite wrappers
+                String ns = biome.unwrapKey().map(k -> k.identifier().getNamespace()).orElse("minecraft");
+                if (obj.has("sources") && obj.get("sources").isJsonObject()) {
+                    JsonElement modRule = obj.getAsJsonObject("sources").get(ns);
+                    if (modRule != null && modRule.isJsonObject()) {
+                        EvalResult res = evalRuleJson(modRule.getAsJsonObject(), biome, y, depthAbove, depthBelow, underwater, cold, seaLevel, minY, maxY, depth + 1);
+                        if (res.state != null || res.badlands) {
+                            yield res;
+                        }
+                    }
+                }
+                if (obj.has("base") && obj.get("base").isJsonObject()) {
+                    yield evalRuleJson(obj.getAsJsonObject("base"), biome, y, depthAbove, depthBelow, underwater, cold, seaLevel, minY, maxY, depth + 1);
+                }
+                yield EvalResult.NONE;
+            }
+        };
+    }
+
+    private static boolean evalConditionJson(
+            JsonObject obj,
+            Holder<Biome> biome,
+            int y,
+            int depthAbove,
+            int depthBelow,
+            boolean underwater,
+            boolean cold,
+            int seaLevel,
+            int minY,
+            int maxY,
+            int depth) {
+        if (depth > 16) {
+            return false;
+        }
+        String type = str(obj, "type");
+        if (type == null) {
+            return false;
+        }
+        return switch (type) {
+            case "minecraft:biome" -> matchesBiomeList(obj.get("biome_is"), biome);
+            case "minecraft:not" -> {
+                JsonElement inv = obj.get("invert");
+                yield inv != null && inv.isJsonObject()
+                        && !evalConditionJson(inv.getAsJsonObject(), biome, y, depthAbove, depthBelow, underwater, cold, seaLevel, minY, maxY, depth + 1);
+            }
+            case "minecraft:above_preliminary_surface" -> true;
+            case "minecraft:hole", "minecraft:steep" -> false;
+            case "minecraft:temperature" -> cold;
+            case "minecraft:stone_depth" -> {
+                String surfaceType = str(obj, "surface_type");
+                int stoneDepth = "ceiling".equals(surfaceType) ? depthBelow : depthAbove;
+                int offset = intVal(obj, "offset", 0);
+                int surfaceDepth = boolVal(obj, "add_surface_depth", false) ? 3 : 0;
+                int secondary = intVal(obj, "secondary_depth_range", 0) / 2;
+                yield stoneDepth <= 1 + offset + surfaceDepth + secondary;
+            }
+            case "minecraft:water" -> {
+                int offset = intVal(obj, "offset", 0);
+                int depthMult = intVal(obj, "surface_depth_multiplier", 0);
+                boolean addStone = boolVal(obj, "add_stone_depth", false);
+                int term = (addStone ? depthAbove : 0) + depthMult * 3;
+                int target = seaLevel + offset;
+                yield underwater ? (y + term >= target && y >= target) : (y + term >= target);
+            }
+            case "minecraft:y_above" -> {
+                int anchorY = resolveAnchor(obj.get("anchor"), minY, maxY);
+                int depthMult = intVal(obj, "surface_depth_multiplier", 0);
+                boolean addStone = boolVal(obj, "add_stone_depth", false);
+                int extra = (addStone ? depthAbove : 0) + depthMult * 3;
+                yield y + extra >= anchorY;
+            }
+            case "minecraft:vertical_gradient" -> {
+                int trueY = resolveAnchor(obj.get("true_at_and_below"), minY, maxY);
+                int falseY = resolveAnchor(obj.get("false_at_and_above"), minY, maxY);
+                if (y <= trueY) {
+                    yield true;
+                }
+                if (y >= falseY) {
+                    yield false;
+                }
+                yield y <= (trueY + falseY) / 2;
+            }
+            case "minecraft:noise_threshold" -> {
+                double minT = doubleVal(obj, "min_threshold", -1.0);
+                double maxT = doubleVal(obj, "max_threshold", 1.0);
+                yield 0.0 >= minT && 0.0 <= maxT;
+            }
+            default -> false;
+        };
+    }
+
+    private static boolean matchesBiomeList(@Nullable JsonElement elem, Holder<Biome> biome) {
+        if (elem == null) {
+            return false;
+        }
+        String biomeId = biome.unwrapKey().map(k -> k.identifier().toString()).orElse("");
+        if (elem.isJsonPrimitive()) {
+            return matchSingleBiome(elem.getAsString(), biomeId, biome);
+        }
+        if (elem.isJsonArray()) {
+            for (JsonElement item : elem.getAsJsonArray()) {
+                if (item.isJsonPrimitive() && matchSingleBiome(item.getAsString(), biomeId, biome)) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static boolean matchSingleBiome(String spec, String biomeId, Holder<Biome> biome) {
+        if (spec.startsWith("#")) {
+            Identifier tagId = Identifier.tryParse(spec.substring(1));
+            return tagId != null && biome.is(TagKey.create(Registries.BIOME, tagId));
+        }
+        return spec.equals(biomeId);
+    }
+
+    private static int resolveAnchor(@Nullable JsonElement elem, int minY, int maxY) {
+        if (elem == null || !elem.isJsonObject()) {
+            return 0;
+        }
+        JsonObject o = elem.getAsJsonObject();
+        if (o.has("absolute")) {
+            return intVal(o, "absolute", 0);
+        }
+        if (o.has("above_bottom")) {
+            return minY + intVal(o, "above_bottom", 0);
+        }
+        if (o.has("below_top")) {
+            return maxY - intVal(o, "below_top", 0);
+        }
+        return 0;
+    }
+
+    private static @Nullable BlockState parseBlockState(@Nullable JsonElement elem) {
+        if (elem == null || !elem.isJsonObject()) {
+            return null;
+        }
+        String name = str(elem.getAsJsonObject(), "Name");
+        if (name == null) {
+            return null;
+        }
+        Identifier id = Identifier.tryParse(name);
+        if (id == null) {
+            return null;
+        }
+        return BuiltInRegistries.BLOCK.getOptional(id).map(Block::defaultBlockState).orElse(null);
+    }
+
+    private static @Nullable String str(JsonObject obj, String key) {
+        JsonElement e = obj.get(key);
+        return e != null && e.isJsonPrimitive() ? e.getAsString() : null;
+    }
+
+    private static int intVal(JsonObject obj, String key, int def) {
+        JsonElement e = obj.get(key);
+        return e != null && e.isJsonPrimitive() ? e.getAsInt() : def;
+    }
+
+    private static double doubleVal(JsonObject obj, String key, double def) {
+        JsonElement e = obj.get(key);
+        return e != null && e.isJsonPrimitive() ? e.getAsDouble() : def;
+    }
+
+    private static boolean boolVal(JsonObject obj, String key, boolean def) {
+        JsonElement e = obj.get(key);
+        return e != null && e.isJsonPrimitive() ? e.getAsBoolean() : def;
+    }
+
+    // ---- Tree & Fungus analyzer (26.2 ConfiguredFeature API) ----
+
+    private record TreeInfo(BlockState trunk, BlockState leaves, byte shape, int density, int height) {
+        static final TreeInfo NONE = new TreeInfo(Blocks.AIR.defaultBlockState(), Blocks.AIR.defaultBlockState(), TREE_NONE, 0, 0);
+    }
+
+    private record TreeCandidate(BlockState trunk, BlockState leaves, byte shape, double expectedPerChunk, int height) {
+    }
+
+    private static TreeInfo analyzeTrees(Holder<Biome> biome, RegistryOps<JsonElement> jsonOps, RandomSource random) {
+        List<HolderSet<PlacedFeature>> steps = biome.value().getGenerationSettings().features();
+        List<TreeCandidate> found = new ArrayList<>();
+        for (HolderSet<PlacedFeature> step : steps) {
+            for (Holder<PlacedFeature> placedHolder : step) {
+                try {
+                    if (placedHolder == null || !placedHolder.isBound()) {
+                        continue;
+                    }
+                    PlacedFeature placed = placedHolder.value();
+                    double count = estimatePlacementCount(placed.placement());
+                    if (count <= 0.001) {
+                        continue;
+                    }
+                    if (placed.feature() != null && placed.feature().isBound()) {
+                        collectTrees(placed.feature().value(), count, found, jsonOps, random, 0);
+                    }
+                } catch (RuntimeException ignored) {
+                }
+            }
+        }
+        if (found.isEmpty()) {
+            return TreeInfo.NONE;
+        }
+
+        double totalCount = 0.0;
+        for (TreeCandidate c : found) {
+            totalCount += c.expectedPerChunk;
+        }
+        TreeCandidate best = found.stream()
+                .max(Comparator.comparingDouble(c -> c.shape == TREE_FUNGUS ? c.expectedPerChunk * 0.65 : c.expectedPerChunk))
+                .orElse(found.getFirst());
+
+        int density;
+        if (totalCount < 0.03) {
+            return TreeInfo.NONE;
+        } else if (totalCount < 0.5) {
+            density = (int) Math.round(30 + totalCount * 110);
+        } else {
+            double norm = 1.0 - Math.exp(-totalCount * 0.28);
+            density = Math.clamp(Math.round(80 + norm * 165), 40, 245);
+        }
+        return new TreeInfo(best.trunk, best.leaves, best.shape, density, Math.clamp(best.height, 3, 24));
+    }
+
+    private static void collectTrees(
+            @Nullable ConfiguredFeature<?, ?> configured,
+            double weight,
+            List<TreeCandidate> out,
+            RegistryOps<JsonElement> jsonOps,
+            RandomSource random,
+            int depth) {
+        if (configured == null || depth > 6 || weight <= 0.001) {
+            return;
+        }
+        FeatureConfiguration config = configured.config();
+        if (config instanceof TreeConfiguration tree) {
+            BlockState trunk = sampleProvider(tree.trunkProvider, random);
+            BlockState leaves = sampleProvider(tree.foliageProvider, random);
+            if (!leaves.isAir()) {
+                if (trunk.isAir()) {
+                    trunk = Blocks.OAK_LOG.defaultBlockState();
+                }
+                int baseHeight = tree.trunkPlacer != null ? tree.trunkPlacer.getBaseHeight() : 5;
+                byte shape = classifyFoliage(tree.foliagePlacer, baseHeight);
+                int height = Math.max(3, baseHeight);
+                out.add(new TreeCandidate(trunk, leaves, shape, weight, height));
+            }
+            return;
+        }
+        if (config instanceof HugeFungusConfiguration fungus) {
+            BlockState stem = fungus.stemState != null ? fungus.stemState : Blocks.AIR.defaultBlockState();
+            BlockState hat = fungus.hatState != null ? fungus.hatState : Blocks.AIR.defaultBlockState();
+            if (!hat.isAir()) {
+                out.add(new TreeCandidate(stem.isAir() ? hat : stem, hat, TREE_FUNGUS, weight, 6));
+            }
+            return;
+        }
+        if (config instanceof HugeMushroomFeatureConfiguration mushroom) {
+            BlockState stem = sampleProvider(mushroom.stemProvider(), random);
+            BlockState cap = sampleProvider(mushroom.capProvider(), random);
+            if (!cap.isAir()) {
+                out.add(new TreeCandidate(stem.isAir() ? cap : stem, cap, TREE_FUNGUS, weight, 5));
+            }
+            return;
+        }
+        if (config instanceof RandomFeatureConfiguration sel) {
+            double remaining = 1.0;
+            for (WeightedPlacedFeature wf : sel.features()) {
+                double p = Math.clamp(wf.chance(), 0.0f, 1.0f);
+                collectTrees(wf.feature().value().feature().value(), weight * p, out, jsonOps, random, depth + 1);
+                remaining -= p;
+            }
+            if (remaining > 0.01) {
+                collectTrees(sel.defaultFeature().value().feature().value(), weight * remaining, out, jsonOps, random, depth + 1);
+            }
+            return;
+        }
+        if (config instanceof RandomBooleanFeatureConfiguration sel) {
+            collectTrees(sel.featureTrue.value().feature().value(), weight * 0.5, out, jsonOps, random, depth + 1);
+            collectTrees(sel.featureFalse.value().feature().value(), weight * 0.5, out, jsonOps, random, depth + 1);
+            return;
+        }
+        // Handle SimpleRandomSelector & custom modded selectors via getSubFeatures() or JSON
+        List<Holder<ConfiguredFeature<?, ?>>> subs = configured.getSubFeatures().toList();
+        if (subs.size() > 1) {
+            double share = weight / subs.size();
+            for (Holder<ConfiguredFeature<?, ?>> sub : subs) {
+                if (sub.value() != configured) {
+                    collectTrees(sub.value(), share, out, jsonOps, random, depth + 1);
+                }
+            }
+            return;
+        }
+        inspectModdedTreeJson(configured, weight, out, jsonOps);
+    }
+
+    private static void inspectModdedTreeJson(ConfiguredFeature<?, ?> configured, double weight, List<TreeCandidate> out, RegistryOps<JsonElement> jsonOps) {
+        String className = configured.feature().getClass().getName();
+        if (className.startsWith("net.minecraft.")) {
+            return;
+        }
+        try {
+            JsonElement json = ConfiguredFeature.DIRECT_CODEC.encodeStart(jsonOps, configured).result().orElse(null);
+            if (json == null) {
+                return;
+            }
+            BlockState[] found = new BlockState[2];
+            scanJsonForTreeBlocks(json, found, 0);
+            if (found[0] != null && found[1] != null) {
+                out.add(new TreeCandidate(found[0], found[1], TREE_BLOB, weight, 5));
+            }
+        } catch (RuntimeException ignored) {
+        }
+    }
+
+    private static void scanJsonForTreeBlocks(JsonElement elem, BlockState[] found, int depth) {
+        if (depth > 8 || (found[0] != null && found[1] != null)) {
+            return;
+        }
+        if (elem.isJsonObject()) {
+            JsonObject obj = elem.getAsJsonObject();
+            String name = str(obj, "Name");
+            if (name != null) {
+                Identifier id = Identifier.tryParse(name);
+                if (id != null) {
+                    BuiltInRegistries.BLOCK.getOptional(id).ifPresent(block -> {
+                        BlockState state = block.defaultBlockState();
+                        if (found[0] == null && state.is(BlockTags.LOGS)) {
+                            found[0] = state;
+                        } else if (found[1] == null && (state.is(BlockTags.LEAVES) || state.is(BlockTags.WART_BLOCKS))) {
+                            found[1] = state;
+                        }
+                    });
+                }
+            }
+            for (var entry : obj.entrySet()) {
+                scanJsonForTreeBlocks(entry.getValue(), found, depth + 1);
+            }
+        } else if (elem.isJsonArray()) {
+            for (JsonElement child : elem.getAsJsonArray()) {
+                scanJsonForTreeBlocks(child, found, depth + 1);
+            }
+        }
+    }
+
+    private static BlockState sampleProvider(@Nullable BlockStateProvider provider, RandomSource random) {
+        if (provider == null) {
+            return Blocks.AIR.defaultBlockState();
+        }
+        try {
+            BlockState state = provider.getState(null, random, BlockPos.ZERO);
+            return state != null ? state : Blocks.AIR.defaultBlockState();
+        } catch (RuntimeException e) {
+            return Blocks.AIR.defaultBlockState();
+        }
+    }
+
+    private static byte classifyFoliage(@Nullable FoliagePlacer placer, int baseHeight) {
+        if (placer instanceof SpruceFoliagePlacer || placer instanceof PineFoliagePlacer || placer instanceof MegaPineFoliagePlacer) {
+            return TREE_CONE;
+        }
+        if (placer instanceof MegaJungleFoliagePlacer || baseHeight >= 10) {
+            return TREE_TALL;
+        }
+        if (placer instanceof AcaciaFoliagePlacer) {
+            return TREE_FLAT;
+        }
+        if (placer instanceof DarkOakFoliagePlacer || placer instanceof CherryFoliagePlacer || placer instanceof RandomSpreadFoliagePlacer) {
+            return TREE_BROAD;
+        }
+        return TREE_BLOB;
+    }
+
+    private static double estimatePlacementCount(List<PlacementModifier> modifiers) {
+        double count = 1.0;
+        for (PlacementModifier mod : modifiers) {
+            try {
+                JsonElement json = PlacementModifier.CODEC.encodeStart(JsonOps.INSTANCE, mod).result().orElse(null);
+                if (json == null || !json.isJsonObject()) {
+                    continue;
+                }
+                JsonObject obj = json.getAsJsonObject();
+                String type = str(obj, "type");
+                if (type == null) {
+                    continue;
+                }
+                switch (type) {
+                    case "minecraft:count", "minecraft:count_on_every_layer" -> count *= estimateIntProviderJson(obj.get("count"));
+                    case "minecraft:rarity_filter" -> {
+                        int chance = intVal(obj, "chance", 1);
+                        if (chance > 0) {
+                            count /= chance;
+                        }
+                    }
+                    case "minecraft:noise_based_count" -> {
+                        int ratio = intVal(obj, "noise_to_count_ratio", 1);
+                        double offset = doubleVal(obj, "noise_offset", 0.0);
+                        count *= Math.max(0.25, Math.max(0.0, ratio * (0.35 + offset)));
+                    }
+                    case "minecraft:noise_threshold_count" -> {
+                        int below = intVal(obj, "below_noise", 0);
+                        int above = intVal(obj, "above_noise", 0);
+                        count *= 0.5 * (below + above);
+                    }
+                    default -> {
+                    }
+                }
+            } catch (RuntimeException ignored) {
+            }
+        }
+        return count;
+    }
+
+    private static double estimateIntProviderJson(@Nullable JsonElement elem) {
+        if (elem == null) {
+            return 1.0;
+        }
+        if (elem.isJsonPrimitive()) {
+            return elem.getAsDouble();
+        }
+        if (elem.isJsonObject()) {
+            JsonObject obj = elem.getAsJsonObject();
+            if (obj.has("value") && obj.get("value").isJsonObject()) {
+                JsonObject v = obj.getAsJsonObject("value");
+                if (v.has("min_inclusive") && v.has("max_inclusive")) {
+                    return 0.5 * (v.get("min_inclusive").getAsDouble() + v.get("max_inclusive").getAsDouble());
+                }
+            }
+            if (obj.has("distribution") && obj.get("distribution").isJsonArray()) {
+                JsonArray arr = obj.getAsJsonArray("distribution");
+                double wSum = 0.0;
+                double vSum = 0.0;
+                for (JsonElement item : arr) {
+                    if (item.isJsonObject()) {
+                        JsonObject entry = item.getAsJsonObject();
+                        double w = doubleVal(entry, "weight", 1.0);
+                        vSum += w * estimateIntProviderJson(entry.get("data"));
+                        wSum += w;
+                    }
+                }
+                return wSum > 0 ? vSum / wSum : 1.0;
+            }
+        }
+        return 1.0;
+    }
+
+    static int stateId(BlockState state) {
+        return Block.getId(state);
+    }
+
+    static BlockState stateFromId(int id) {
+        BlockState state = Block.stateById(id);
+        return state != null ? state : Blocks.AIR.defaultBlockState();
+    }
+}

@@ -3,13 +3,22 @@ package io.github.octomiku01.lodgen;
 import java.util.List;
 import net.minecraft.core.Holder;
 import net.minecraft.world.level.biome.Biome;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * Accepts coarse horizon section columns (32 x 32 height/biome grids at LOD levels 1..4) without exposing any Voxy
  * types to server-only code.
  */
 public interface CoarseSink {
-    record Column(int sx, int sz, int[] heights, Holder<Biome>[] biomes) {
+    /**
+     * @param heights          32 x 32 primary heights (ground surface in normal/floating mode; cavern floor in ceiling mode)
+     * @param secondaryHeights optional 32 x 32 secondary heights: island underside in {@link HorizonStyles#MODE_FLOATING},
+     *                         cavern ceiling in {@link HorizonStyles#MODE_CEILING}, or {@code null} in normal mode
+     */
+    record Column(int sx, int sz, int[] heights, @Nullable int[] secondaryHeights, Holder<Biome>[] biomes) {
+        public Column(int sx, int sz, int[] heights, Holder<Biome>[] biomes) {
+            this(sx, sz, heights, null, biomes);
+        }
     }
 
     /** Whether Voxy currently has a heavy backlog and the caller should pause briefly */
