@@ -86,7 +86,7 @@
   "config.lodgen.mapRadius": "Karten-Reichweite",
   "config.lodgen.mapRadius.tooltip": "Solange ein Spieler die 3D-Karte offen hat, wird das Gelände dort, wohin sie schaut, zuerst erzeugt, bis zu dieser Entfernung (in Chunks) von ihm, auch über die Reichweite hinaus. 0 schaltet das ab",
   "config.lodgen.horizonRadius": "Horizont-Reichweite",
-  "config.lodgen.horizonRadius.tooltip": "Experimentell. Hinter der Reichweite zeigen grobe LODs bis zu so vielen Chunks den Horizont: nur Höhe und Biom des Bodens, viel billiger als echte LODs, die sie ersetzen, sobald sie kommen. Andere Spieler mit dieser Mod bekommen ihn über das Netzwerk. Aus: keine",
+  "config.lodgen.horizonRadius.tooltip": "Schnelle grobe LODs (L4 bis L1) direkt aus dem Welt-Noise bis zu so vielen Chunks Entfernung: füllt den Horizont in Sekunden, während echte LODs nahe Chunks verfeinern. Andere Spieler mit dieser Mod bekommen ihn über das Netzwerk ohne den Seed. Aus: keine",
   "lodgen.map.cut": "Aufgeschnitten bei Y %s",
   "lodgen.map.key.cut.button": "Bild↑/↓",
   "lodgen.map.key.cut": "Schnitt",

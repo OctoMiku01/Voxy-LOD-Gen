@@ -2,11 +2,15 @@ package io.github.octomiku01.lodgen.client;
 
 import io.github.octomiku01.lodgen.LodChunk;
 import io.github.octomiku01.lodgen.LodChunkPayload;
+import io.github.octomiku01.lodgen.VoxyCoarseSink;
 import java.util.ArrayDeque;
 import me.cortex.voxy.common.world.service.VoxelIngestService;
 import me.cortex.voxy.commonImpl.WorldIdentifier;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
+import net.minecraft.world.level.chunk.LevelChunkSection;
+import net.minecraft.world.level.chunk.PalettedContainerFactory;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * Hands LODs received from the server to Voxy. LODs that arrive before Voxy is ready (e.g. right after joining) are
@@ -18,6 +22,8 @@ final class ClientLodReceiver {
     private static final int RETRIES_PER_TICK = 64;
 
     private static final ArrayDeque<LodChunkPayload> PENDING = new ArrayDeque<>();
+    private static @Nullable PalettedContainerFactory emptyAirFactory;
+    private static @Nullable LevelChunkSection emptyAirSection;
     /** Handed to Voxy since joining, for the F3 screen */
     private static int received;
 
@@ -44,6 +50,8 @@ final class ClientLodReceiver {
 
     static void clear() {
         PENDING.clear();
+        emptyAirFactory = null;
+        emptyAirSection = null;
         received = 0;
     }
 
@@ -53,6 +61,14 @@ final class ClientLodReceiver {
 
     static int pending() {
         return PENDING.size();
+    }
+
+    private static LevelChunkSection emptyAir(PalettedContainerFactory factory) {
+        if (emptyAirFactory != factory || emptyAirSection == null) {
+            emptyAirFactory = factory;
+            emptyAirSection = new LevelChunkSection(factory);
+        }
+        return emptyAirSection;
     }
 
     /**
@@ -70,13 +86,21 @@ final class ClientLodReceiver {
         if (world == null) {
             return false;
         }
+        PalettedContainerFactory factory = level.palettedContainerFactory();
         boolean[] accepted = {true};
-        LodChunk.decode(payload.data(), level.palettedContainerFactory(), (sectionY, section, skyLight, blockLight) -> {
+        int[] highestY = {Integer.MIN_VALUE};
+        LodChunk.decode(payload.data(), factory, (sectionY, section, skyLight, blockLight) -> {
+            if (sectionY > highestY[0]) {
+                highestY[0] = sectionY;
+            }
             if (accepted[0] && !VoxelIngestService.rawIngest(world, section, payload.x(), sectionY, payload.z(), blockLight, skyLight)) {
                 accepted[0] = false;
             }
         });
         if (accepted[0]) {
+            if (highestY[0] != Integer.MIN_VALUE) {
+                VoxyCoarseSink.clearSkyAbove(world, payload.x(), payload.z(), highestY[0] + 1, level.getMaxSectionY(), emptyAir(factory));
+            }
             received++;
         }
         return accepted[0];
