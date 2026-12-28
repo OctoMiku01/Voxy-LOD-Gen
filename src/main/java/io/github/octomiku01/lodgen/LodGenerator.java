@@ -531,6 +531,8 @@ final class LodGenerator {
     private volatile boolean paused;
     /** The server's ticks take longer than tickTimeLimit: only one worker runs until they are fast again */
     private volatile boolean throttled;
+    /** ProtoChunk share of the unified thread budget (0 during the brief L4 panorama-first burst) */
+    private volatile int protoThreadBudget = 1;
     private volatile double rate;
     private int turn; // scheduler thread only
     /** The players fillQueue takes turns between, with their progress, so a new task can go to all of them; scheduler thread only */
@@ -565,8 +567,8 @@ final class LodGenerator {
             LodGen.LOGGER.info("Players without operator rights get LODs up to {} chunks away, the 3D map up to {}", config.radiusFor(false),
                     config.mapRadiusFor(false));
         }
-        // Players with a smaller radius get the horizon from where their LODs end
-        this.horizon = !benchmark && config.horizonRadius > config.radiusFor(false) ? new LodHorizon(this, config) : null;
+        // Fast coarse horizon fills the distant terrain immediately (and previews inside radius while real LODs build)
+        this.horizon = !benchmark && config.horizonRadius > 0 ? new LodHorizon(this, config) : null;
         this.structureScan = config.structures && config.mapStructures ? new StructureScan(this, config) : null;
     }
 
@@ -646,11 +648,7 @@ final class LodGenerator {
         if (this.horizon != null) {
             List<LodHorizon.Target> targets = new ArrayList<>();
             for (Viewer viewer : current) {
-                // Under a ceiling (the Nether) the ground cannot be found from above, and the fog hides the distance
-                if (viewer.level.dimensionType().hasCeiling()) {
-                    continue;
-                }
-                if (viewer.host || viewer.player != null && ServerPlayNetworking.canSend(viewer.player, LodHorizonPayload.TYPE)) {
+                if (viewer.host || viewer.player != null && ServerPlayNetworking.canSend(viewer.player, LodCoarseHorizonPayload.TYPE)) {
                     if (!this.pausedPlayers.contains(viewer.id)) {
                         targets.add(horizonTarget(viewer));
                     }
@@ -666,8 +664,8 @@ final class LodGenerator {
 
     /** Whether this player gets the horizon */
     private boolean getsHorizon(Viewer viewer) {
-        return this.horizon != null && !viewer.level.dimensionType().hasCeiling()
-                && (viewer.host || viewer.player != null && ServerPlayNetworking.canSend(viewer.player, LodHorizonPayload.TYPE));
+        return this.horizon != null
+                && (viewer.host || viewer.player != null && ServerPlayNetworking.canSend(viewer.player, LodCoarseHorizonPayload.TYPE));
     }
 
     /**
@@ -846,9 +844,6 @@ final class LodGenerator {
         this.config.threads = updated.threads;
         this.config.threadsWhilePaused = updated.threadsWhilePaused;
         this.adjustThreads();
-        if (this.horizon != null) {
-            this.horizon.adjustThreads();
-        }
         LodGen.LOGGER.info("Performance set to {} ({} threads)", updated.performance, updated.workerThreads());
     }
 
@@ -978,7 +973,8 @@ final class LodGenerator {
                 }
                 if (this.getsHorizon(viewer)) {
                     LodHorizon.Status horizon = this.horizon.status(horizonTarget(viewer));
-                    rings += ", horizon " + ringStatus(horizon.ring(), horizon.toRing()) + " (" + horizon.done() + " LODs, "
+                    String stage = horizon.lvl() > 0 ? "L" + horizon.lvl() + " " : "";
+                    rings += ", horizon " + stage + ringStatus(horizon.ring(), horizon.toRing()) + " (" + horizon.done() + " LODs, "
                             + String.format("%.0f/s", horizon.rate()) + (horizon.waiting() != null ? ", waits: " + horizon.waiting() : "") + ")";
                 }
                 text.append(String.format("; %s in %s: %s, %d LOD chunks, time left: %s", viewer.name, viewer.level.dimension().identifier(),
@@ -1062,7 +1058,8 @@ final class LodGenerator {
                 if (this.getsHorizon(viewer)) {
                     LodHorizon.Status horizon = this.horizon.status(horizonTarget(viewer));
                     String waiting = viewerPaused ? "paused" : horizon.waiting();
-                    text.append(LodChat.newLine()).append(LodChat.label("  Horizon  ")).append(LodChat.progress(horizon.ring(), horizon.toRing()));
+                    String label = horizon.lvl() > 0 ? "  Horizon L" + horizon.lvl() + "  " : "  Horizon  ";
+                    text.append(LodChat.newLine()).append(LodChat.label(label)).append(LodChat.progress(horizon.ring(), horizon.toRing()));
                     if (waiting != null) {
                         text.append(Component.literal("  waits: " + waiting).withStyle(ChatFormatting.YELLOW));
                     } else if (horizon.ring() <= horizon.toRing()) {
@@ -1222,7 +1219,7 @@ final class LodGenerator {
                 boolean full = false;
                 this.updateThrottle();
                 this.adjustThreads();
-                if (!this.paused) {
+                if (!this.paused && this.protoThreadBudget > 0) {
                     full = this.fillQueue();
                 }
 
@@ -1334,7 +1331,7 @@ final class LodGenerator {
     }
 
     private int capacity() {
-        return this.threads() * 2;
+        return this.protoThreadBudget * 2;
     }
 
     /** Details reach no further than the player's LODs themselves, also when featureRadius is set larger than radius */
@@ -1342,7 +1339,7 @@ final class LodGenerator {
         return Math.min(this.config.featureRadius, viewer.radius);
     }
 
-    // While the game is paused it needs no CPU time, so more workers can run
+    // Total shared worker thread budget across ProtoChunks and Fast-Horizon
     private int threads() {
         if (this.server.isPaused()) {
             return this.config.workerThreadsWhilePaused();
@@ -1372,14 +1369,37 @@ final class LodGenerator {
     }
 
     private void adjustThreads() {
-        int wanted = this.threads();
-        if (wanted > this.workers.getMaximumPoolSize()) {
-            this.workers.setMaximumPoolSize(wanted);
-            this.workers.setCorePoolSize(wanted);
-        } else if (wanted < this.workers.getMaximumPoolSize()) {
+        int total = Math.max(1, this.threads());
+        int horizonBudget = 0;
+        int protoBudget = total;
+        if (!this.paused && this.horizon != null) {
+            if (this.horizon.needsPanorama()) {
+                // Panorama-first: give all configured threads to L4 horizon for a few seconds so terrain fills immediately
+                horizonBudget = total;
+                protoBudget = 0;
+            } else if (this.horizon.hasWork()) {
+                if (this.idle()) {
+                    horizonBudget = total;
+                    protoBudget = 1;
+                } else if (total >= 2) {
+                    int div = this.horizon.needsNearDetail() && total >= 6 ? 3 : 4;
+                    horizonBudget = Math.max(1, total / div);
+                    protoBudget = total - horizonBudget;
+                }
+            }
+        }
+        this.protoThreadBudget = protoBudget;
+        if (this.horizon != null) {
+            this.horizon.setThreadBudget(horizonBudget);
+        }
+        int poolWanted = Math.max(1, protoBudget);
+        if (poolWanted > this.workers.getMaximumPoolSize()) {
+            this.workers.setMaximumPoolSize(poolWanted);
+            this.workers.setCorePoolSize(poolWanted);
+        } else if (poolWanted < this.workers.getMaximumPoolSize()) {
             // Extra workers finish their chunk, then stop
-            this.workers.setCorePoolSize(wanted);
-            this.workers.setMaximumPoolSize(wanted);
+            this.workers.setCorePoolSize(poolWanted);
+            this.workers.setMaximumPoolSize(poolWanted);
         }
     }
 

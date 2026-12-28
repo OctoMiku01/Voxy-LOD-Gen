@@ -36,6 +36,8 @@ public class LodGen implements ModInitializer {
         UpdateCheck.start();
         PayloadTypeRegistry.clientboundPlay().register(LodChunkPayload.TYPE, LodChunkPayload.CODEC);
         PayloadTypeRegistry.clientboundPlay().register(LodHorizonPayload.TYPE, LodHorizonPayload.CODEC);
+        PayloadTypeRegistry.clientboundPlay().register(LodCoarseHorizonPayload.TYPE, LodCoarseHorizonPayload.CODEC);
+        PayloadTypeRegistry.clientboundPlay().register(HorizonStylesPayload.TYPE, HorizonStylesPayload.CODEC);
         PayloadTypeRegistry.clientboundPlay().register(FarEntitiesPayload.TYPE, FarEntitiesPayload.CODEC);
         PayloadTypeRegistry.clientboundPlay().register(MapPlayersPayload.TYPE, MapPlayersPayload.CODEC);
         PayloadTypeRegistry.clientboundPlay().register(MapPlayersPayload.TYPE_FACING, MapPlayersPayload.CODEC_FACING);
@@ -65,6 +67,13 @@ public class LodGen implements ModInitializer {
             // Benchmark mode (-Dlodgen.benchmark=true) measures generation speed without Voxy and without a player
             boolean benchmark = Boolean.getBoolean("lodgen.benchmark");
             LodConfig config = LodConfig.load();
+            if (Boolean.getBoolean("lodgen.horizonBench")) {
+                new LodWorkerThread(() -> {
+                    LodBench.runHorizonSelfTest(server, config);
+                    server.execute(() -> server.halt(false));
+                }, "LodGen-HorizonBench").start();
+                return;
+            }
             StructureMarkers.start(server);
             if (config.enabled) {
                 generator = new LodGenerator(server, config, benchmark);
@@ -78,6 +87,7 @@ public class LodGen implements ModInitializer {
                 generator.stop();
                 generator = null;
             }
+            HorizonStyles.clearServer();
             StructureMarkers.stop();
             farPlayers = null;
         });
