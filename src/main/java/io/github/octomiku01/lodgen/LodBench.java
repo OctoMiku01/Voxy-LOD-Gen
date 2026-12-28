@@ -181,6 +181,33 @@ final class LodBench {
                         String.format(Locale.ROOT, "%.0f", totalChunks / sec),
                         String.format(Locale.ROOT, "%.1f", count / sec), threads);
             }
+
+            // Exercise HorizonStyles + Nether & End samplers
+            for (ServerLevel dim : server.getAllLevels()) {
+                HorizonStyles.DimensionStyles styles = HorizonStyles.of(dim);
+                LodHorizonSampler dimSampler = new LodHorizonSampler(dim, new ChunkCache<>(4096), new LodHorizonSampler.Estimate());
+                long tDim = System.nanoTime();
+                LodHorizonSampler.Grid grid = dimSampler.sampleGrid(0, 0, 16, 32);
+                double dimMs = (System.nanoTime() - tDim) / 1e6;
+                int nonVoid = 0;
+                int minH = Integer.MAX_VALUE;
+                int maxH = Integer.MIN_VALUE;
+                for (int i = 0; i < grid.heights().length; i++) {
+                    int h = grid.heights()[i];
+                    boolean active = styles.mode() == HorizonStyles.MODE_CEILING
+                            ? (grid.secondaryHeights() != null && grid.secondaryHeights()[i] > h)
+                            : h > dim.getMinY();
+                    if (active) {
+                        nonVoid++;
+                        minH = Math.min(minH, h);
+                        maxH = Math.max(maxH, h);
+                    }
+                }
+                LodGen.LOGGER.info("Horizon dim {} (mode={}): styles={} biomes, L4 grid sampled in {} ms (active={}/1024, y={}..{})",
+                        dim.dimension().identifier(), styles.mode(), styles.biomes().size(),
+                        String.format(Locale.ROOT, "%.1f", dimMs), nonVoid,
+                        nonVoid > 0 ? minH : 0, nonVoid > 0 ? maxH : 0);
+            }
         } catch (Throwable t) {
             LodGen.LOGGER.error("Horizon benchmark failed", t);
         } finally {

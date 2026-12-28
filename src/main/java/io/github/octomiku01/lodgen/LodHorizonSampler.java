@@ -16,52 +16,78 @@ import net.minecraft.world.level.levelgen.RandomState;
 import net.minecraft.world.level.levelgen.densityfunction.DensityFunction;
 import net.minecraft.world.level.levelgen.densityfunction.DensitySampler;
 import net.minecraft.world.level.levelgen.densityfunction.DensitySamplerSet;
+import net.minecraft.world.level.levelgen.densityfunction.DfRewriteRule;
 import net.minecraft.world.level.levelgen.densityfunction.SamplerContext;
 import net.minecraft.world.level.levelgen.densityfunction.generator.ConstantFunction;
+import net.minecraft.world.level.levelgen.densityfunction.generator.EndIslandFunction;
 import net.minecraft.world.level.levelgen.densityfunction.op.BinaryFunction;
 import net.minecraft.world.level.levelgen.densityfunction.op.CacheFunction;
 import net.minecraft.world.level.levelgen.densityfunction.op.ClampFunction;
+import net.minecraft.world.level.levelgen.densityfunction.op.FindTopSurfaceFunction;
 import net.minecraft.world.level.levelgen.densityfunction.op.InterpolatedFunction;
 import net.minecraft.world.level.levelgen.densityfunction.op.UnaryFunction;
 import org.jetbrains.annotations.Nullable;
 
 /**
- * Samples ground height and biome directly from the world generator's noise without running chunk generation.
+ * Samples ground height, optional underside/ceiling height, and biome directly from the world generator's noise
+ * without running chunk generation.
  * <p>
- * For {@link NoiseBasedChunkGenerator}, uses two fast paths:
- * <ol>
- * <li>When the router's 2D {@code chunkSurfaceLevel} tracks the real surface closely enough for the requested step,
- *     a single 2D density evaluation yields the height (~2 microseconds per column).</li>
- * <li>Otherwise (calibration, fine steps, End islands, or generators like Tectonic whose 3D terrain diverges from the
- *     preliminary surface), probes {@code finalDensity} directly on noise-cell corners with a cached
- *     {@link SamplerContext} and linear zero-crossing interpolation—skipping {@code NoiseChunk}, {@code Aquifer}, and
- *     per-block vertical scans.</li>
- * </ol>
+ * Supports three dimension modes automatically:
+ * <ul>
+ * <li><b>Normal</b> (Overworld &amp; standard dimensions): extracts the cave-free terrain spine from
+ *     {@code finalDensity} (so cave entrances do not create false holes), strips trilinear interpolation overhead on
+ *     cell-aligned probes, and uses the calibrated 2D {@code chunkSurfaceLevel} fast path when accurate enough.</li>
+ * <li><b>Floating</b> (End, Aether, floating-island dimensions): samples both island top and real underside Y.</li>
+ * <li><b>Ceiling</b> (Nether &amp; roofed dimensions): finds the main open cavern floor and ceiling around
+ *     {@code seaLevel}.</li>
+ * </ul>
  * One instance per worker thread; the shared {@link ChunkCache} and {@link Estimate} are thread-safe.
  */
 final class LodHorizonSampler {
-    /** A 32 x 32 grid of ground heights and biomes for one coarse Voxy WorldSection column */
-    record Grid(int[] heights, Holder<Biome>[] biomes) {
+    /** A 32 x 32 grid of heights, optional secondary heights (underside/ceiling), and biomes */
+    record Grid(int[] heights, @Nullable int[] secondaryHeights, Holder<Biome>[] biomes) {
     }
+
+    private static final DfRewriteRule STRIP_INTERPOLATION = new DfRewriteRule() {
+        @Override
+        public DensityFunction rewrite(DensityFunction fn) {
+            if (fn instanceof InterpolatedFunction interp) {
+                return this.rewrite(interp.input());
+            }
+            return fn.rewriteChildren(this);
+        }
+    };
+
+    /** Vanilla End island field threshold below which no End stone generates */
+    private static final float END_VOID_THRESHOLD = -0.84375F;
 
     private final ServerLevel level;
     private final ChunkGenerator generator;
     private final RandomState randomState;
     private final BiomeResolver biomes;
+    private final byte mode;
     /** Height of the ground at sampled block positions; shared by all threads in the dimension */
     private final ChunkCache<Integer> heights;
     private final Estimate estimate;
     private final int minY;
     private final int maxY;
+    private final int seaLevel;
     private final int cellXz;
     private final int cellY;
     private final @Nullable DensitySampler.Bound quickSurface;
-    private final @Nullable DensitySampler.Bound finalDensity;
+    /** Cave-free terrain density with interpolation stripped (for cell-aligned normal probing) */
+    private final @Nullable DensitySampler.Bound terrainDensity;
+    /** Full density with interpolation stripped (for floating undersides & Nether caverns) */
+    private final @Nullable DensitySampler.Bound fullDensity;
+    /** End island 2D erosion field for instant void rejection in vanilla-like End dimensions */
+    private final @Nullable DensitySampler.Bound endIslandField;
+    private final boolean vanillaEndCeiling;
 
     LodHorizonSampler(ServerLevel level, ChunkCache<Integer> heights, Estimate estimate) {
         this.level = level;
         this.generator = level.getChunkSource().getGenerator();
         this.randomState = level.getChunkSource().randomState();
+        this.mode = HorizonStyles.detectMode(level);
         this.heights = heights;
         this.estimate = estimate;
         if (this.generator instanceof NoiseBasedChunkGenerator noiseGen) {
@@ -69,27 +95,41 @@ final class LodHorizonSampler {
             NoiseSettings noiseSettings = settings.noiseSettings().clampToHeightAccessor(level);
             this.minY = noiseSettings.minY();
             this.maxY = noiseSettings.minY() + noiseSettings.height() - 1;
+            this.seaLevel = settings.seaLevel();
             NoiseRouter router = settings.noiseRouter();
             int[] cell = detectCellSize(router.finalDensity());
             this.cellXz = cell[0];
             this.cellY = cell[1];
             SamplerContext ctx = SamplerContext.builder().enableCaches().build();
             DensitySamplerSet samplers = this.randomState.samplersWithContext(ctx);
-            this.finalDensity = samplers.get(router.finalDensity());
-            // Unwrap the outer 16x1 interpolation on chunkSurfaceLevel so arbitrary grid steps evaluate one point
+            DensityFunction fullRawFn = STRIP_INTERPOLATION.rewrite(router.finalDensity());
+            DensityFunction terrainFn = extractTerrainDensity(router);
+            DensityFunction terrainRawFn = terrainFn == router.finalDensity() ? fullRawFn : STRIP_INTERPOLATION.rewrite(terrainFn);
+            this.fullDensity = samplers.get(fullRawFn);
+            this.terrainDensity = samplers.get(terrainRawFn);
             DensityFunction surfaceFn = unwrapSurface(router.chunkSurfaceLevel());
-            this.quickSurface = isTrivial(surfaceFn) ? null : samplers.get(surfaceFn);
-            // Share the cached SamplerContext with biome lookups so 2D climate noises are reused
+            this.quickSurface = this.mode == HorizonStyles.MODE_NORMAL && !isTrivial(surfaceFn) ? samplers.get(surfaceFn) : null;
+            boolean hasEndIsland = this.mode == HorizonStyles.MODE_FLOATING && containsEndIsland(router.erosion(), 0);
+            this.endIslandField = hasEndIsland ? samplers.get(STRIP_INTERPOLATION.rewrite(router.erosion())) : null;
+            this.vanillaEndCeiling = hasEndIsland && level.dimension().equals(net.minecraft.world.level.Level.END);
             this.biomes = this.generator.getBiomeSource().createResolver(this.randomState.createClimateSampler(ctx));
         } else {
             this.minY = level.getMinY();
             this.maxY = level.getMaxY();
+            this.seaLevel = level.getSeaLevel();
             this.cellXz = 4;
             this.cellY = 8;
             this.quickSurface = null;
-            this.finalDensity = null;
+            this.terrainDensity = null;
+            this.fullDensity = null;
+            this.endIslandField = null;
+            this.vanillaEndCeiling = false;
             this.biomes = this.generator.getBiomeSource().createUncachedResolver(this.randomState);
         }
+    }
+
+    byte mode() {
+        return this.mode;
     }
 
     /**
@@ -98,12 +138,20 @@ final class LodHorizonSampler {
      * Index is {@code vx + vz * size}.
      */
     Grid sampleGrid(int originX, int originZ, int step, int size) {
+        if (this.mode == HorizonStyles.MODE_FLOATING) {
+            return this.sampleFloatingGrid(originX, originZ, step, size);
+        }
+        if (this.mode == HorizonStyles.MODE_CEILING) {
+            return this.sampleCeilingGrid(originX, originZ, step, size);
+        }
+        return this.sampleNormalGrid(originX, originZ, step, size);
+    }
+
+    private Grid sampleNormalGrid(int originX, int originZ, int step, int size) {
         int count = size * size;
         int[] gridHeights = new int[count];
         Holder<Biome>[] gridBiomes = HorizonSamples.newBiomes(count);
-        // When step is finer than the noise cell size (e.g. L1 = 2 blocks vs cellXz = 4), sample once per noise cell
-        // corner and bilinearly interpolate between corners: ~3.5x faster and smoother slopes
-        if (this.finalDensity != null && step < this.cellXz && (this.cellXz % step) == 0 && (size * step) % this.cellXz == 0) {
+        if (this.terrainDensity != null && step < this.cellXz && (this.cellXz % step) == 0 && (size * step) % this.cellXz == 0) {
             int ratio = this.cellXz / step;
             int cells = (size * step) / this.cellXz;
             int corners = cells + 1;
@@ -112,7 +160,7 @@ final class LodHorizonSampler {
                 int z = originZ + cz * this.cellXz;
                 int row = cz * corners;
                 for (int cx = 0; cx < corners; cx++) {
-                    cornerH[row + cx] = this.height(originX + cx * this.cellXz, z, step);
+                    cornerH[row + cx] = this.normalHeight(originX + cx * this.cellXz, z, step);
                 }
             }
             int half = step >> 1;
@@ -144,7 +192,7 @@ final class LodHorizonSampler {
                     gridBiomes[row + vx] = this.biomes.getNoiseBiome(QuartPos.fromBlock(wx), QuartPos.fromBlock(surface), QuartPos.fromBlock(wz));
                 }
             }
-            return new Grid(gridHeights, gridBiomes);
+            return new Grid(gridHeights, null, gridBiomes);
         }
         int half = step >> 1;
         for (int vz = 0; vz < size; vz++) {
@@ -152,13 +200,63 @@ final class LodHorizonSampler {
             int row = vz * size;
             for (int vx = 0; vx < size; vx++) {
                 int x = originX + vx * step + half;
-                int height = this.height(x, z, step);
+                int height = this.normalHeight(x, z, step);
                 int surface = Math.max(height, this.minY);
                 gridHeights[row + vx] = height;
                 gridBiomes[row + vx] = this.biomes.getNoiseBiome(QuartPos.fromBlock(x), QuartPos.fromBlock(surface), QuartPos.fromBlock(z));
             }
         }
-        return new Grid(gridHeights, gridBiomes);
+        return new Grid(gridHeights, null, gridBiomes);
+    }
+
+    /** Floating-island dimensions (End, The Aether): samples both top and real bottom Y of each column's island */
+    private Grid sampleFloatingGrid(int originX, int originZ, int step, int size) {
+        int count = size * size;
+        int[] tops = new int[count];
+        int[] bottoms = new int[count];
+        Holder<Biome>[] gridBiomes = HorizonSamples.newBiomes(count);
+        int[] span = new int[2];
+        int half = step >> 1;
+        for (int vz = 0; vz < size; vz++) {
+            int z = originZ + vz * step + half;
+            int row = vz * size;
+            for (int vx = 0; vx < size; vx++) {
+                int x = originX + vx * step + half;
+                this.floatingSpan(x, z, span);
+                int top = span[0];
+                int bottom = span[1];
+                tops[row + vx] = top;
+                bottoms[row + vx] = bottom;
+                int sampleY = top > this.minY ? top : Math.max(this.minY, 64);
+                gridBiomes[row + vx] = this.biomes.getNoiseBiome(QuartPos.fromBlock(x), QuartPos.fromBlock(sampleY), QuartPos.fromBlock(z));
+            }
+        }
+        return new Grid(tops, bottoms, gridBiomes);
+    }
+
+    /** Ceiling dimensions (Nether): samples floor and ceiling Y of the primary open cavern span around seaLevel */
+    private Grid sampleCeilingGrid(int originX, int originZ, int step, int size) {
+        int count = size * size;
+        int[] floors = new int[count];
+        int[] ceilings = new int[count];
+        Holder<Biome>[] gridBiomes = HorizonSamples.newBiomes(count);
+        int[] span = new int[2];
+        int half = step >> 1;
+        for (int vz = 0; vz < size; vz++) {
+            int z = originZ + vz * step + half;
+            int row = vz * size;
+            for (int vx = 0; vx < size; vx++) {
+                int x = originX + vx * step + half;
+                this.ceilingCavernSpan(x, z, span);
+                int floor = span[0];
+                int ceiling = span[1];
+                floors[row + vx] = floor;
+                ceilings[row + vx] = ceiling;
+                int sampleY = ceiling > floor ? Math.clamp(floor + 2, this.minY, this.maxY) : Math.clamp(this.seaLevel + 4, this.minY, this.maxY);
+                gridBiomes[row + vx] = this.biomes.getNoiseBiome(QuartPos.fromBlock(x), QuartPos.fromBlock(sampleY), QuartPos.fromBlock(z));
+            }
+        }
+        return new Grid(floors, ceilings, gridBiomes);
     }
 
     /**
@@ -174,7 +272,7 @@ final class LodHorizonSampler {
             for (int j = 0; j < corners; j++) {
                 int x = chunkX * 16 + i * step;
                 int z = chunkZ * 16 + j * step;
-                int height = this.heights.get(LodGenerator.pack(x, z), key -> this.height(x, z, step));
+                int height = this.heights.get(LodGenerator.pack(x, z), key -> this.normalHeight(x, z, step));
                 int surface = Math.max(height, this.minY);
                 chunkHeights[i * corners + j] = height;
                 chunkBiomes[i * corners + j] = this.biomes.getNoiseBiome(QuartPos.fromBlock(x), QuartPos.fromBlock(surface), QuartPos.fromBlock(z));
@@ -183,39 +281,207 @@ final class LodHorizonSampler {
         return new HorizonSamples(step, chunkHeights, chunkBiomes);
     }
 
-    private int height(int x, int z, int step) {
-        if (this.finalDensity == null) {
+    private int normalHeight(int x, int z, int step) {
+        if (this.terrainDensity == null) {
             return this.generator.getBaseHeight(x, z, Heightmap.Types.OCEAN_FLOOR_WG, this.level, this.randomState);
         }
         if (this.quickSurface != null) {
             int quick = Math.round(this.quickSurface.sampleValue(x, 0, z));
-            if (step >= 4) {
+            // Only allow the 2D shortcut at L4 (step >= 16) after spatially diverse calibration;
+            // L1..L3 always use exact 3D probing (guided by quick + upperMargin) so they align seamlessly with L0 chunks.
+            if (step >= 16) {
                 int offset = this.estimate.offset(step);
                 if (offset != Estimate.UNKNOWN) {
                     return Math.clamp(quick + offset, this.minY, this.maxY + 1);
                 }
             }
-            int exact = this.exactNoiseHeight(x, z, quick);
-            this.estimate.learn(exact - quick);
+            int exact = this.exactNoiseHeight(this.terrainDensity, x, z, quick);
+            if ((x & 127) < 16 && (z & 127) < 16) {
+                this.estimate.learn(exact - quick);
+            }
             return exact;
         }
-        return this.exactNoiseHeight(x, z, Integer.MIN_VALUE);
+        return this.exactNoiseHeight(this.terrainDensity, x, z, Integer.MIN_VALUE);
+    }
+
+    private void floatingSpan(int x, int z, int[] out) {
+        if (this.fullDensity == null) {
+            int h = this.generator.getBaseHeight(x, z, Heightmap.Types.OCEAN_FLOOR_WG, this.level, this.randomState);
+            out[0] = h;
+            out[1] = h > this.minY ? Math.max(this.minY, h - 20) : this.minY;
+            return;
+        }
+        int sx = Math.floorDiv(x, this.cellXz) * this.cellXz;
+        int sz = Math.floorDiv(z, this.cellXz) * this.cellXz;
+        if (this.endIslandField != null && this.endIslandField.sampleValue(sx, 0, sz) <= END_VOID_THRESHOLD) {
+            out[0] = this.minY;
+            out[1] = this.minY;
+            return;
+        }
+        int topCap = this.vanillaEndCeiling ? Math.min(this.maxY, 96) : this.maxY;
+        int alignedMaxY = Math.floorDiv(topCap, this.cellY) * this.cellY;
+        int alignedMinY = Math.floorDiv(this.minY, this.cellY) * this.cellY;
+        int stride = this.cellY * 2;
+
+        float prevD = this.fullDensity.sampleValue(sx, alignedMaxY, sz);
+        int prevY = alignedMaxY;
+        int solidY = Integer.MIN_VALUE;
+        float solidD = 0.0F;
+        if (prevD > 0.0F) {
+            solidY = alignedMaxY;
+            solidD = prevD;
+        } else {
+            for (int y = alignedMaxY - stride; y >= alignedMinY; y -= stride) {
+                float d = this.fullDensity.sampleValue(sx, y, sz);
+                if (d > 0.0F) {
+                    solidY = y;
+                    solidD = d;
+                    break;
+                }
+                prevY = y;
+                prevD = d;
+            }
+            if (solidY == Integer.MIN_VALUE && prevY > alignedMinY) {
+                float d = this.fullDensity.sampleValue(sx, alignedMinY, sz);
+                if (d > 0.0F) {
+                    solidY = alignedMinY;
+                    solidD = d;
+                }
+            }
+        }
+        if (solidY == Integer.MIN_VALUE) {
+            out[0] = this.minY;
+            out[1] = this.minY;
+            return;
+        }
+
+        int topY = solidY == alignedMaxY ? topCap + 1 : this.refineTop(this.fullDensity, sx, sz, solidY, solidD, prevY, prevD);
+        // Scan downward from solidY to find the island's true underside
+        int lastSolidY = solidY;
+        float lastSolidD = solidD;
+        int bottomY = this.minY;
+        for (int y = solidY - this.cellY; y >= alignedMinY; y -= this.cellY) {
+            float d = this.fullDensity.sampleValue(sx, y, sz);
+            if (d <= 0.0F) {
+                float span = lastSolidD - d;
+                bottomY = span <= 0.0F ? lastSolidY : Math.clamp(y + Math.round((lastSolidY - y) * (-d / span)), this.minY, topY);
+                break;
+            }
+            lastSolidY = y;
+            lastSolidD = d;
+        }
+        out[0] = topY;
+        out[1] = Math.min(bottomY, topY - 1);
     }
 
     /**
-     * Finds the first air block above solid ground by probing {@code finalDensity} directly on cell corners.
-     * Stepping at {@code 2 * cellY} and linearly interpolating the zero crossing inside the surface cell avoids
-     * allocating a {@code NoiseChunk} or scanning hundreds of empty air blocks.
+     * Scans a ceiling dimension column (e.g. Nether) for open cavern air runs and picks the main navigable cavern
+     * (preferring spans covering or near {@code seaLevel}). Writes {@code [floorY, ceilingY]} into {@code out},
+     * or {@code [minY, minY]} when the column is solid from bedrock to roof.
      */
-    private int exactNoiseHeight(int x, int z, int quickHint) {
-        // Align to noise cell corners so InterpolatedFunction evaluates 1 corner instead of 8
+    private void ceilingCavernSpan(int x, int z, int[] out) {
+        if (this.fullDensity == null) {
+            out[0] = this.minY;
+            out[1] = this.minY;
+            return;
+        }
+        int sx = Math.floorDiv(x, this.cellXz) * this.cellXz;
+        int sz = Math.floorDiv(z, this.cellXz) * this.cellXz;
+        int stepY = this.cellY;
+        int lowLimit = Math.floorDiv(this.minY + stepY, stepY) * stepY;
+        int highLimit = Math.floorDiv(this.maxY - stepY, stepY) * stepY;
+
+        boolean inAir = false;
+        int runStartY = lowLimit;
+        float runStartSolidD = 1.0F;
+        float runStartAirD = 0.0F;
+
+        int bestFloor = this.minY;
+        int bestCeiling = this.minY;
+        int bestScore = Integer.MIN_VALUE;
+
+        int prevY = lowLimit;
+        float prevD = this.fullDensity.sampleValue(sx, lowLimit, sz);
+        if (prevD <= 0.0F) {
+            inAir = true;
+            runStartY = lowLimit;
+            runStartSolidD = 1.0F;
+            runStartAirD = prevD;
+        }
+
+        for (int y = lowLimit + stepY; y <= highLimit; y += stepY) {
+            float d = this.fullDensity.sampleValue(sx, y, sz);
+            if (!inAir && d <= 0.0F) {
+                inAir = true;
+                runStartY = y;
+                runStartSolidD = prevD;
+                runStartAirD = d;
+            } else if (inAir && d > 0.0F) {
+                int floor = interpolateCrossing(prevY == runStartY ? runStartY - stepY : runStartY - stepY, runStartSolidD, runStartY, runStartAirD);
+                int ceiling = interpolateCrossing(prevY, prevD, y, d);
+                int score = scoreCavernSpan(floor, ceiling);
+                if (score > bestScore) {
+                    bestScore = score;
+                    bestFloor = floor;
+                    bestCeiling = ceiling;
+                }
+                inAir = false;
+            }
+            prevY = y;
+            prevD = d;
+        }
+        if (inAir) {
+            int floor = interpolateCrossing(runStartY - stepY, runStartSolidD, runStartY, runStartAirD);
+            int ceiling = highLimit;
+            int score = scoreCavernSpan(floor, ceiling);
+            if (score > bestScore) {
+                bestFloor = floor;
+                bestCeiling = ceiling;
+            }
+        }
+        if (bestCeiling - bestFloor < 3) {
+            out[0] = this.minY;
+            out[1] = this.minY;
+        } else {
+            out[0] = Math.clamp(bestFloor, this.minY, this.maxY);
+            out[1] = Math.clamp(bestCeiling, bestFloor, this.maxY);
+        }
+    }
+
+    private int scoreCavernSpan(int floor, int ceiling) {
+        int height = ceiling - floor;
+        if (height < 3) {
+            return Integer.MIN_VALUE;
+        }
+        int bonus = 0;
+        // Strongly favour the primary Nether ocean cavern containing seaLevel (y=32) or just above it
+        if (floor <= this.seaLevel + 8 && ceiling >= this.seaLevel + 4) {
+            bonus += 1000;
+        } else if (floor >= this.seaLevel && floor <= this.seaLevel + 48) {
+            bonus += 500;
+        }
+        return bonus + height;
+    }
+
+    private int interpolateCrossing(int y0, float d0, int y1, float d1) {
+        float denom = d0 - d1;
+        if (Math.abs(denom) < 1e-6F) {
+            return (y0 + y1) >> 1;
+        }
+        float t = Math.clamp(d0 / denom, 0.0F, 1.0F);
+        return Math.clamp(y0 + Math.round((y1 - y0) * t), this.minY, this.maxY + 1);
+    }
+
+    /**
+     * Finds the first air block above solid ground by probing {@code density} directly on cell corners.
+     */
+    private int exactNoiseHeight(DensitySampler.Bound density, int x, int z, int quickHint) {
         int sx = Math.floorDiv(x, this.cellXz) * this.cellXz;
         int sz = Math.floorDiv(z, this.cellXz) * this.cellXz;
         int alignedMaxY = Math.floorDiv(this.maxY, this.cellY) * this.cellY;
         int alignedMinY = Math.floorDiv(this.minY, this.cellY) * this.cellY;
         int stride = this.cellY * 2;
 
-        // Start just above the expected surface when we have a calibrated upper bound, falling back upward if solid
         int startY = alignedMaxY;
         if (quickHint != Integer.MIN_VALUE) {
             int margin = this.estimate.upperMargin();
@@ -227,10 +493,10 @@ final class LodHorizonSampler {
             }
         }
 
-        float aboveDensity = this.finalDensity.sampleValue(sx, startY, sz);
+        float aboveDensity = density.sampleValue(sx, startY, sz);
         while (aboveDensity > 0.0F && startY < alignedMaxY) {
             startY = Math.min(alignedMaxY, startY + stride * 2);
-            aboveDensity = this.finalDensity.sampleValue(sx, startY, sz);
+            aboveDensity = density.sampleValue(sx, startY, sz);
         }
         if (aboveDensity > 0.0F) {
             return this.maxY + 1;
@@ -238,27 +504,27 @@ final class LodHorizonSampler {
 
         int prevY = startY;
         for (int y = startY - stride; y >= alignedMinY; y -= stride) {
-            float d = this.finalDensity.sampleValue(sx, y, sz);
+            float d = density.sampleValue(sx, y, sz);
             if (d > 0.0F) {
-                return this.refineSurface(sx, sz, y, d, prevY, aboveDensity);
+                return this.refineTop(density, sx, sz, y, d, prevY, aboveDensity);
             }
             prevY = y;
             aboveDensity = d;
         }
         if (prevY > alignedMinY) {
-            float d = this.finalDensity.sampleValue(sx, alignedMinY, sz);
+            float d = density.sampleValue(sx, alignedMinY, sz);
             if (d > 0.0F) {
-                return this.refineSurface(sx, sz, alignedMinY, d, prevY, aboveDensity);
+                return this.refineTop(density, sx, sz, alignedMinY, d, prevY, aboveDensity);
             }
         }
         return this.minY;
     }
 
     /** Refines the bracket [lowY (solid, >0), highY (air, <=0)] to one noise cell, then interpolates the zero crossing */
-    private int refineSurface(int sx, int sz, int lowY, float lowD, int highY, float highD) {
+    private int refineTop(DensitySampler.Bound density, int sx, int sz, int lowY, float lowD, int highY, float highD) {
         if (highY - lowY > this.cellY) {
             int midY = lowY + this.cellY;
-            float midD = this.finalDensity.sampleValue(sx, midY, sz);
+            float midD = density.sampleValue(sx, midY, sz);
             if (midD > 0.0F) {
                 lowY = midY;
                 lowD = midD;
@@ -271,9 +537,47 @@ final class LodHorizonSampler {
         if (span <= 0.0F) {
             return lowY + 1;
         }
-        // Linear interpolation matches Vanilla's vertical cell interpolation along cell corners
         int surface = lowY + Math.round((highY - lowY) * (lowD / span)) + 1;
         return Math.clamp(surface, this.minY, this.maxY + 1);
+    }
+
+    /**
+     * Extracts the cave-free terrain spine from {@code router.finalDensity()} (Vanilla wraps terrain and noodle caves
+     * as {@code min(terrain, caves)}), falling back to {@code chunkSurfaceLevel}'s inner density if present.
+     */
+    private static DensityFunction extractTerrainDensity(NoiseRouter router) {
+        DensityFunction cur = unwrapSimple(router.finalDensity());
+        for (int depth = 0; depth < 4; depth++) {
+            if (cur instanceof BinaryFunction bin) {
+                if (bin.type() == BinaryFunction.Type.MIN) {
+                    return bin.left();
+                }
+                if (bin.type() == BinaryFunction.Type.ADD) {
+                    cur = unwrapSimple(bin.left());
+                    continue;
+                }
+            }
+            break;
+        }
+        DensityFunction surf = unwrapSurface(router.chunkSurfaceLevel());
+        if (surf instanceof FindTopSurfaceFunction top) {
+            return top.density();
+        }
+        return router.finalDensity();
+    }
+
+    private static DensityFunction unwrapSimple(DensityFunction fn) {
+        DensityFunction current = fn;
+        for (int depth = 0; depth < 8; depth++) {
+            if (current instanceof CacheFunction cache) {
+                current = cache.input();
+            } else if (current instanceof ClampFunction clamp) {
+                current = clamp.input();
+            } else {
+                break;
+            }
+        }
+        return current;
     }
 
     private static DensityFunction unwrapSurface(DensityFunction fn) {
@@ -288,6 +592,31 @@ final class LodHorizonSampler {
             }
         }
         return current;
+    }
+
+    private static boolean containsEndIsland(DensityFunction fn, int depth) {
+        if (depth > 8 || fn == null) {
+            return false;
+        }
+        if (fn instanceof EndIslandFunction) {
+            return true;
+        }
+        if (fn instanceof CacheFunction c) {
+            return containsEndIsland(c.input(), depth + 1);
+        }
+        if (fn instanceof InterpolatedFunction i) {
+            return containsEndIsland(i.input(), depth + 1);
+        }
+        if (fn instanceof ClampFunction cl) {
+            return containsEndIsland(cl.input(), depth + 1);
+        }
+        if (fn instanceof UnaryFunction u) {
+            return containsEndIsland(u.input(), depth + 1);
+        }
+        if (fn instanceof BinaryFunction b) {
+            return containsEndIsland(b.left(), depth + 1) || containsEndIsland(b.right(), depth + 1);
+        }
+        return false;
     }
 
     private static boolean isTrivial(DensityFunction fn) {
@@ -359,34 +688,28 @@ final class LodHorizonSampler {
                     this.maxPositive = difference;
                 }
                 if (this.count >= NEEDED) {
+                    this.cachedMargin = Math.max(32, this.maxPositive + 32);
+                }
+                if (this.count >= FREEZE_AT) {
                     double mean = this.sum / this.count;
                     double spread = Math.sqrt(Math.max(0.0, this.sumSquares / this.count - mean * mean));
-                    int finest = 0;
-                    for (int candidate = COARSEST_STEP; candidate >= 4 && spread <= Math.max(candidate, 6); candidate /= 2) {
-                        finest = candidate;
-                    }
+                    // Only trust direct 2D L4 heights when the 2D estimate stays tight across many biomes
+                    int finest = spread <= 6.0 && Math.abs(mean) <= 10.0 ? COARSEST_STEP : 0;
                     this.cachedOffset = (int) Math.round(mean);
-                    this.cachedMargin = Math.max(32, this.maxPositive + 32);
-                    if (this.count >= FREEZE_AT) {
-                        this.frozen = true;
-                        this.finestStep = finest;
-                        LodGen.LOGGER.info("Horizon: 2D surface estimate calibrated (offset {} blocks, spread {} blocks over {} samples): {}",
-                                String.format(Locale.ROOT, "%.1f", mean), String.format(Locale.ROOT, "%.1f", spread), this.count,
-                                finest == 0 ? "using fast 3D noise probing"
-                                        : "used directly at step " + finest + "+ blocks");
-                    } else if (this.finestStep == -1) {
-                        this.finestStep = finest;
-                    }
+                    this.frozen = true;
+                    this.finestStep = finest;
+                    LodGen.LOGGER.info("Horizon: 2D surface estimate calibrated (offset {} blocks, spread {} blocks over {} samples): {}",
+                            String.format(Locale.ROOT, "%.1f", mean), String.format(Locale.ROOT, "%.1f", spread), this.count,
+                            finest == 0 ? "using fast 3D noise probing"
+                                    : "used directly at step " + finest + "+ blocks");
                 }
             }
         }
 
-        /** Safe margin above the 2D surface estimate to begin downward 3D probing, or UNKNOWN before calibration */
         int upperMargin() {
             return this.cachedMargin;
         }
 
-        /** @return offset to add to the 2D surface estimate at this step, or UNKNOWN if exact 3D probing is needed */
         int offset(int step) {
             int finest = this.finestStep;
             return finest > 0 && step >= finest ? this.cachedOffset : UNKNOWN;

@@ -11,10 +11,10 @@ Eigenständige Fabric-Mod (`lodgen`, MIT-Lizenz, GitHub `OctoMiku01/Voxy-LOD-Gen
 - **Entrypoints (`io.github.octomiku01.lodgen`):** `LodGen` (`main`), `client.LodGenClient` (`client`), `client.LodModMenu` (`modmenu`).
 - **Zentrale Server-/Kernklassen:**
   - Generierung & Drosselung: `LodGenerator`, `LodWorkerThread`, `LodChunkBuilder`, `LodChunk`, `LodLight`, `LodStructures`, `LodPerformance`, `LodConfig` (`config/lodgen.json`).
-  - Cache, Horizon, Pregen & Diagnose: `LodCache` (`<world>/lodgen/cache`, Default `cacheSize = 15360` MB, übersetzt Block-/Biom-IDs über `cache/mappings` bei Mod-Updates), `SavedChunks`, `LodHorizon`/`LodHorizonSampler`/`LodHorizonBuilder`/`HorizonStore` (`<world>/lodgen/samples`), `LodPregen`, `LodBench`/`LodBenchReport`, `LodCompare`, `StructureMarkers`/`StructureScan`.
-  - Auslieferung & Payloads: `VoxySink`, `NetworkSink`, `FarPlayers`, `LodChunkPayload`, `LodHorizonPayload`, `VoxyMarkerPayload`, `FarEntitiesPayload`, `Map*Payload`.
+  - Cache, Horizon, Pregen & Diagnose: `LodCache` (`<world>/lodgen/cache`, Default `cacheSize = 15360` MB, übersetzt Block-/Biom-IDs über `cache/mappings` bei Mod-Updates), `SavedChunks`, `LodHorizon`/`LodHorizonSampler`/`HorizonStyles`/`VoxyCoarseSink` (Fast-Horizon direkt in Voxy `L4..L1`, Start mit 64-Chunk-Nahbereich bis `L1` + vollem `L4`-Panorama, pro-Biom-Bäume/Oberflächen, In-Place-Verfeinerung ohne Oktree-Lücken), `LodHorizonBuilder`/`HorizonStore` (`<world>/lodgen/samples`), `LodPregen`, `LodBench`/`LodBenchReport`, `LodCompare`, `StructureMarkers`/`StructureScan`.
+  - Auslieferung & Payloads: `VoxySink`, `VoxyCoarseSink`, `CoarseSink`, `NetworkSink`, `FarPlayers`, `LodChunkPayload`, `LodHorizonPayload`, `LodCoarseHorizonPayload`, `HorizonStylesPayload`, `VoxyMarkerPayload`, `FarEntitiesPayload`, `Map*Payload`.
 - **Client & 3D-Karte:** `client.ClientLodReceiver`, `client.ClientHorizonReceiver`, `client.FarEntities`, `client.VoxyMarker` (Auto-Reset über `lodgen-marker`), `client.LodDebugEntry` (F3-Zeile) sowie `client.map.*` (`MapScreen`, `MapCamera`, `MapStructures`, `MapPlayers`, `MapProgress`, `MapContextMenu`, `ShaderMap`, adaptiert aus dem MIT-lizenzierten 3D Maps Voxy Addon, siehe `THIRD_PARTY_NOTICES`).
-- **Mixins:** `src/main/resources/lodgen.mixins.json` (Weltgen/Server + `map.*`) und `src/main/resources/lodgen.voxy.mixins.json` (`required: false`, gesteuert über `VoxyMixinPlugin`).
+- **Mixins:** `src/main/resources/lodgen.mixins.json` (Weltgen/Server + `map.*`) und `src/main/resources/lodgen.voxy.mixins.json` (`required: false`, gesteuert über `VoxyMixinPlugin`; u. a. `WorldUpdaterMixin`, `ModelFactoryMixin`, `NodeManagerMixin`, `WorldSectionMixin`).
 - **Laufzeitdaten & Konfiguration:**
   - `config/lodgen.json` (Einstellungen inkl. `radius`, `featureRadius`, `horizonRadius`, `mapRadius`, `performance`, `tickTimeLimit`, `cacheSize`, `playerRadius`/`playerMapRadius`).
   - `<world>/lodgen/cache/<dim>/{terrain,details}` + `cache/mappings` (Server-LOD-Cache), `<world>/lodgen/samples/` (Horizont-Messpunkte), `<world>/lodgen/players/<uuid>/` (Fortschritt & `voxy-marker.txt`).
@@ -33,8 +33,8 @@ Eigenständige Fabric-Mod (`lodgen`, MIT-Lizenz, GitHub `OctoMiku01/Voxy-LOD-Gen
 
 ## Branches, Versionierung & Release
 
-- **`main`**: Minecraft 26.3 (`0.5.x`, aktuell `0.5.14`), `Latest`-Release auf GitHub.
-- **`mc/26.2`**: Minecraft 26.2 (`0.4.x`, aktuell `0.4.24`), aktive Spielversion des Nutzers – wird parallel gepflegt, kein Stonecutter.
+- **`main`**: Minecraft 26.3 (`0.5.x`, aktuell `0.5.15`), `Latest`-Release auf GitHub.
+- **`mc/26.2`**: Minecraft 26.2 (`0.4.x`, aktuell `0.4.25`), aktive Spielversion des Nutzers – wird parallel gepflegt, kein Stonecutter.
 - **Versionsschema:** Strikt getrennt halten (`0.5.x` = 26.3, `0.4.x` = 26.2; nie `0.5.x` für 26.2 verwenden). Feature-Branches: `features/<name>` und `features/<name>-26.2`.
 - **Veröffentlichung:** GitHub Releases und CurseForge – **kein Modrinth**. Tags `v<mod>-<mc>`, Assets `voxy-lodgen-<mod>+<mc>.jar` + `-sources.jar` (beim GitHub-API-Upload `+` als `%2B` URL-kodieren; 26.2-Releases nicht als `Latest` markieren).
 - **Re-Release statt Versions-Bump:** Für Nachträge zur aktuellen Version werden neue Commits auf `main`/`mc/26.2` gepusht, die bestehenden Tags `v<mod>-<mc>` verschoben (Force-Push) und die Jar-Assets im Release ersetzt (kein neuer `Version x.y.z`-Commit). Nutzer darauf hinweisen, dass Spieler mit bereits geladener Jar dann keine Update-Meldung erhalten.
