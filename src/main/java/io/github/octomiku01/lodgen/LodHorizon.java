@@ -60,6 +60,8 @@ final class LodHorizon {
     private static final long SAVE_INTERVAL_MILLIS = 60_000;
     private static final int MAX_LOGGED_ERRORS = 10;
     private static final double TOKENS_PER_COLUMN = 8.0;
+    /** The most one job costs: the 2 x 2 columns of L3 to L1 */
+    private static final double TOKENS_PER_GROUP = 4 * TOKENS_PER_COLUMN;
 
     private record Pass(int lvl, int maxRadiusChunks) {
     }
@@ -120,6 +122,12 @@ final class LodHorizon {
         /** Only the host; created when first served without loading Voxy on dedicated servers */
         @Nullable CoarseSink sink;
         boolean sinkUnavailable;
+
+        /** The bucket holds at least one job: with a lower limit it takes longer to fill, but it does get full */
+        double tokensAt(long now, double limit) {
+            double most = Math.max(limit, TOKENS_PER_GROUP);
+            return this.lastRefill == 0 ? most : Math.min(most, this.tokens + (now - this.lastRefill) * limit / 1000.0);
+        }
 
         Watcher(ResourceKey<Level> dimension, Path file) {
             this.dimension = dimension;
@@ -211,15 +219,39 @@ final class LodHorizon {
         }
     }
 
-    /** Whether any active player still needs the initial near-field L1 (64 chunks) + full L4 panorama pass */
+    /**
+     * Whether the host still needs the initial near-field L1 (64 chunks) + full L4 panorama pass. It is written straight
+     * to Voxy, so all threads together finish it within seconds.
+     */
     synchronized boolean needsPanorama() {
+        return this.needsPanorama(true, 0);
+    }
+
+    /**
+     * The same for players over the network. How fast they get it is up to {@code maxHorizonChunksPerSecondPerPlayer},
+     * not to the threads, so nobody else's LODs may wait for it.
+     *
+     * @param rightNow only if the limit lets such a player have something now
+     */
+    synchronized boolean needsRemotePanorama(boolean rightNow) {
+        return this.needsPanorama(false, rightNow ? TOKENS_PER_GROUP : 0);
+    }
+
+    // Guarded by this
+    private boolean needsPanorama(boolean host, double tokens) {
         if (this.errors.get() >= MAX_LOGGED_ERRORS) {
             return false;
         }
         List<Target> targets = this.generator.horizonTargets();
         for (Target target : targets) {
+            if (target.host() != host) {
+                continue;
+            }
             Watcher watcher = this.watcherOf(target);
             if (target.host() && (watcher.sinkUnavailable || (watcher.sink != null && watcher.sink.busy()))) {
+                continue;
+            }
+            if (!host && watcher.tokensAt(System.currentTimeMillis(), this.config.maxHorizonChunksPerSecondPerPlayer) < tokens) {
                 continue;
             }
             if (watcher.passStage <= PANORAMA_LAST_STAGE || watcher.needsRecenter(target, BorderBounds.of(target.level(), this.config))) {
@@ -508,9 +540,7 @@ final class LodHorizon {
                 return null;
             }
         } else {
-            double limit = this.config.maxHorizonChunksPerSecondPerPlayer;
-            watcher.tokens = watcher.lastRefill == 0 ? limit
-                    : Math.min(limit, watcher.tokens + (now - watcher.lastRefill) * limit / 1000.0);
+            watcher.tokens = watcher.tokensAt(now, this.config.maxHorizonChunksPerSecondPerPlayer);
             watcher.lastRefill = now;
             if (watcher.tokens < TOKENS_PER_COLUMN) {
                 return null;
