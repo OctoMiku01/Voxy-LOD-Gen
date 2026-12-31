@@ -25,6 +25,7 @@ import net.minecraft.world.level.levelgen.densityfunction.op.CacheFunction;
 import net.minecraft.world.level.levelgen.densityfunction.op.ClampFunction;
 import net.minecraft.world.level.levelgen.densityfunction.op.FindTopSurfaceFunction;
 import net.minecraft.world.level.levelgen.densityfunction.op.InterpolatedFunction;
+import net.minecraft.world.level.levelgen.densityfunction.op.RangeChoiceFunction;
 import net.minecraft.world.level.levelgen.densityfunction.op.UnaryFunction;
 import org.jetbrains.annotations.Nullable;
 
@@ -41,12 +42,21 @@ import org.jetbrains.annotations.Nullable;
  * <li><b>Ceiling</b> (Nether &amp; roofed dimensions): finds the main open cavern floor and ceiling around
  *     {@code seaLevel}.</li>
  * </ul>
- * One instance per worker thread; the shared {@link ChunkCache} and {@link Estimate} are thread-safe.
+ * One instance per worker thread; the shared {@link Estimate} is thread-safe.
  */
 final class LodHorizonSampler {
     /** A 32 x 32 grid of heights, optional secondary heights (underside/ceiling), and biomes */
     record Grid(int[] heights, @Nullable int[] secondaryHeights, Holder<Biome>[] biomes) {
     }
+
+    /** The router refers to its functions by name, and those to others; what they are made of only shows once resolved */
+    private static final DfRewriteRule RESOLVE_REFERENCES = new DfRewriteRule() {
+        @Override
+        public DensityFunction rewrite(DensityFunction fn) {
+            DensityFunction resolved = INLINE_REFERENCE.rewrite(fn);
+            return resolved != fn ? this.rewrite(resolved) : fn.rewriteChildren(this);
+        }
+    };
 
     private static final DfRewriteRule STRIP_INTERPOLATION = new DfRewriteRule() {
         @Override
@@ -58,16 +68,31 @@ final class LodHorizonSampler {
         }
     };
 
+    /**
+     * Vanilla carves the caves into the terrain with {@code range_choice(terrain, ..1.56, min(terrain, entrances), max(caves, pillars))}.
+     * Only the terrain itself is left: a cave entrance would be a hole as wide as a voxel, down to the cave's floor.
+     */
+    private static final DfRewriteRule STRIP_CAVES = new DfRewriteRule() {
+        @Override
+        public DensityFunction rewrite(DensityFunction fn) {
+            if (fn instanceof RangeChoiceFunction choice && choice.maxExclusive() > 0.0F
+                    && choice.whenInRange() instanceof BinaryFunction bin && bin.type() == BinaryFunction.Type.MIN
+                    && (bin.left().equals(choice.input()) || bin.right().equals(choice.input()))) {
+                return this.rewrite(choice.input());
+            }
+            return fn.rewriteChildren(this);
+        }
+    };
+
     /** Vanilla End island field threshold below which no End stone generates */
     private static final float END_VOID_THRESHOLD = -0.84375F;
+    private static final int VANILLA_END_HEIGHT = 128;
 
     private final ServerLevel level;
     private final ChunkGenerator generator;
     private final RandomState randomState;
     private final BiomeResolver biomes;
     private final byte mode;
-    /** Height of the ground at sampled block positions; shared by all threads in the dimension */
-    private final ChunkCache<Integer> heights;
     private final Estimate estimate;
     private final int minY;
     private final int maxY;
@@ -81,14 +106,12 @@ final class LodHorizonSampler {
     private final @Nullable DensitySampler.Bound fullDensity;
     /** End island 2D erosion field for instant void rejection in vanilla-like End dimensions */
     private final @Nullable DensitySampler.Bound endIslandField;
-    private final boolean vanillaEndCeiling;
 
-    LodHorizonSampler(ServerLevel level, ChunkCache<Integer> heights, Estimate estimate) {
+    LodHorizonSampler(ServerLevel level, Estimate estimate) {
         this.level = level;
         this.generator = level.getChunkSource().getGenerator();
         this.randomState = level.getChunkSource().randomState();
         this.mode = HorizonStyles.detectMode(level);
-        this.heights = heights;
         this.estimate = estimate;
         if (this.generator instanceof NoiseBasedChunkGenerator noiseGen) {
             NoiseGeneratorSettings settings = noiseGen.generatorSettings().value();
@@ -97,21 +120,25 @@ final class LodHorizonSampler {
             this.maxY = noiseSettings.minY() + noiseSettings.height() - 1;
             this.seaLevel = settings.seaLevel();
             NoiseRouter router = settings.noiseRouter();
-            int[] cell = detectCellSize(router.finalDensity());
+            DensityFunction finalDensity = RESOLVE_REFERENCES.rewrite(router.finalDensity());
+            DensityFunction surfaceLevel = RESOLVE_REFERENCES.rewrite(router.chunkSurfaceLevel());
+            DensityFunction erosion = RESOLVE_REFERENCES.rewrite(router.erosion());
+            int[] cell = detectCellSize(finalDensity);
             this.cellXz = cell[0];
             this.cellY = cell[1];
             SamplerContext ctx = SamplerContext.builder().enableCaches().build();
             DensitySamplerSet samplers = this.randomState.samplersWithContext(ctx);
-            DensityFunction fullRawFn = STRIP_INTERPOLATION.rewrite(router.finalDensity());
-            DensityFunction terrainFn = extractTerrainDensity(router);
-            DensityFunction terrainRawFn = terrainFn == router.finalDensity() ? fullRawFn : STRIP_INTERPOLATION.rewrite(terrainFn);
+            DensityFunction fullRawFn = STRIP_INTERPOLATION.rewrite(finalDensity);
+            DensityFunction terrainFn = STRIP_CAVES.rewrite(extractTerrainDensity(finalDensity, surfaceLevel));
+            DensityFunction terrainRawFn = STRIP_INTERPOLATION.rewrite(terrainFn);
             this.fullDensity = samplers.get(fullRawFn);
             this.terrainDensity = samplers.get(terrainRawFn);
-            DensityFunction surfaceFn = unwrapSurface(router.chunkSurfaceLevel());
+            DensityFunction surfaceFn = unwrapSurface(surfaceLevel);
             this.quickSurface = this.mode == HorizonStyles.MODE_NORMAL && !isTrivial(surfaceFn) ? samplers.get(surfaceFn) : null;
-            boolean hasEndIsland = this.mode == HorizonStyles.MODE_FLOATING && containsEndIsland(router.erosion(), 0);
-            this.endIslandField = hasEndIsland ? samplers.get(STRIP_INTERPOLATION.rewrite(router.erosion())) : null;
-            this.vanillaEndCeiling = hasEndIsland && level.dimension().equals(net.minecraft.world.level.Level.END);
+            // Only where the islands are the game's own: mods with a higher End also have land beyond that field
+            boolean hasEndIsland = this.mode == HorizonStyles.MODE_FLOATING && noiseSettings.height() <= VANILLA_END_HEIGHT
+                    && containsEndIsland(erosion, 0);
+            this.endIslandField = hasEndIsland ? samplers.get(STRIP_INTERPOLATION.rewrite(erosion)) : null;
             this.biomes = this.generator.getBiomeSource().createResolver(this.randomState.createClimateSampler(ctx));
         } else {
             this.minY = level.getMinY();
@@ -123,7 +150,6 @@ final class LodHorizonSampler {
             this.terrainDensity = null;
             this.fullDensity = null;
             this.endIslandField = null;
-            this.vanillaEndCeiling = false;
             this.biomes = this.generator.getBiomeSource().createUncachedResolver(this.randomState);
         }
     }
@@ -150,7 +176,7 @@ final class LodHorizonSampler {
     private Grid sampleNormalGrid(int originX, int originZ, int step, int size) {
         int count = size * size;
         int[] gridHeights = new int[count];
-        Holder<Biome>[] gridBiomes = HorizonSamples.newBiomes(count);
+        Holder<Biome>[] gridBiomes = CoarseSink.newBiomes(count);
         if (this.terrainDensity != null && step < this.cellXz && (this.cellXz % step) == 0 && (size * step) % this.cellXz == 0) {
             int ratio = this.cellXz / step;
             int cells = (size * step) / this.cellXz;
@@ -214,7 +240,7 @@ final class LodHorizonSampler {
         int count = size * size;
         int[] tops = new int[count];
         int[] bottoms = new int[count];
-        Holder<Biome>[] gridBiomes = HorizonSamples.newBiomes(count);
+        Holder<Biome>[] gridBiomes = CoarseSink.newBiomes(count);
         int[] span = new int[2];
         int half = step >> 1;
         for (int vz = 0; vz < size; vz++) {
@@ -239,7 +265,7 @@ final class LodHorizonSampler {
         int count = size * size;
         int[] floors = new int[count];
         int[] ceilings = new int[count];
-        Holder<Biome>[] gridBiomes = HorizonSamples.newBiomes(count);
+        Holder<Biome>[] gridBiomes = CoarseSink.newBiomes(count);
         int[] span = new int[2];
         int half = step >> 1;
         for (int vz = 0; vz < size; vz++) {
@@ -257,28 +283,6 @@ final class LodHorizonSampler {
             }
         }
         return new Grid(floors, ceilings, gridBiomes);
-    }
-
-    /**
-     * Legacy chunk corner sampling (used by {@link LodPregen} and older network clients).
-     *
-     * @param step blocks between the grid corners (4, 8 or 16)
-     */
-    HorizonSamples sample(int chunkX, int chunkZ, int step) {
-        int corners = HorizonSamples.corners(step);
-        int[] chunkHeights = new int[corners * corners];
-        Holder<Biome>[] chunkBiomes = HorizonSamples.newBiomes(corners * corners);
-        for (int i = 0; i < corners; i++) {
-            for (int j = 0; j < corners; j++) {
-                int x = chunkX * 16 + i * step;
-                int z = chunkZ * 16 + j * step;
-                int height = this.heights.get(LodGenerator.pack(x, z), key -> this.normalHeight(x, z, step));
-                int surface = Math.max(height, this.minY);
-                chunkHeights[i * corners + j] = height;
-                chunkBiomes[i * corners + j] = this.biomes.getNoiseBiome(QuartPos.fromBlock(x), QuartPos.fromBlock(surface), QuartPos.fromBlock(z));
-            }
-        }
-        return new HorizonSamples(step, chunkHeights, chunkBiomes);
     }
 
     private int normalHeight(int x, int z, int step) {
@@ -318,7 +322,7 @@ final class LodHorizonSampler {
             out[1] = this.minY;
             return;
         }
-        int topCap = this.vanillaEndCeiling ? Math.min(this.maxY, 96) : this.maxY;
+        int topCap = this.maxY;
         int alignedMaxY = Math.floorDiv(topCap, this.cellY) * this.cellY;
         int alignedMinY = Math.floorDiv(this.minY, this.cellY) * this.cellY;
         int stride = this.cellY * 2;
@@ -542,11 +546,11 @@ final class LodHorizonSampler {
     }
 
     /**
-     * Extracts the cave-free terrain spine from {@code router.finalDensity()} (Vanilla wraps terrain and noodle caves
+     * Extracts the cave-free terrain spine from {@code finalDensity} (Vanilla wraps terrain and noodle caves
      * as {@code min(terrain, caves)}), falling back to {@code chunkSurfaceLevel}'s inner density if present.
      */
-    private static DensityFunction extractTerrainDensity(NoiseRouter router) {
-        DensityFunction cur = unwrapSimple(router.finalDensity());
+    private static DensityFunction extractTerrainDensity(DensityFunction finalDensity, DensityFunction surfaceLevel) {
+        DensityFunction cur = unwrapSimple(finalDensity);
         for (int depth = 0; depth < 4; depth++) {
             if (cur instanceof BinaryFunction bin) {
                 if (bin.type() == BinaryFunction.Type.MIN) {
@@ -559,11 +563,11 @@ final class LodHorizonSampler {
             }
             break;
         }
-        DensityFunction surf = unwrapSurface(router.chunkSurfaceLevel());
+        DensityFunction surf = unwrapSurface(surfaceLevel);
         if (surf instanceof FindTopSurfaceFunction top) {
             return top.density();
         }
-        return router.finalDensity();
+        return finalDensity;
     }
 
     private static DensityFunction unwrapSimple(DensityFunction fn) {

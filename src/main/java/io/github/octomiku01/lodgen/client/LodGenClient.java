@@ -6,11 +6,11 @@ import com.mojang.renderpearl.api.device.DeviceInfo;
 import com.mojang.renderpearl.api.device.GpuDevice;
 import io.github.octomiku01.lodgen.LodGen;
 import io.github.octomiku01.lodgen.FarEntitiesPayload;
+import io.github.octomiku01.lodgen.HorizonReceiptPayload;
 import io.github.octomiku01.lodgen.HorizonStyles;
 import io.github.octomiku01.lodgen.HorizonStylesPayload;
 import io.github.octomiku01.lodgen.LodChunkPayload;
 import io.github.octomiku01.lodgen.LodCoarseHorizonPayload;
-import io.github.octomiku01.lodgen.LodHorizonPayload;
 import io.github.octomiku01.lodgen.VoxyMarkerPayload;
 import io.github.octomiku01.lodgen.MapPlayersPayload;
 import io.github.octomiku01.lodgen.MapProgressPayload;
@@ -53,8 +53,9 @@ public class LodGenClient implements ClientModInitializer {
         if (FabricLoader.getInstance().isModLoaded("voxy")) {
             ClientPlayNetworking.registerGlobalReceiver(LodChunkPayload.TYPE, (payload, context) -> ClientLodReceiver.receive(payload, context.client()));
             ClientTickEvents.END_CLIENT_TICK.register(ClientLodReceiver::tick);
-            ClientPlayNetworking.registerGlobalReceiver(LodHorizonPayload.TYPE, (payload, context) -> ClientHorizonReceiver.receive(payload, context.client()));
-            ClientPlayNetworking.registerGlobalReceiver(LodCoarseHorizonPayload.TYPE, (payload, context) -> ClientHorizonReceiver.receiveCoarse(payload, context.client()));
+            ClientPlayNetworking.registerGlobalReceiver(LodCoarseHorizonPayload.TYPE, (payload, context) -> ClientHorizonReceiver.receive(payload, context.client()));
+            // Never comes: tells the server that this client confirms the horizon
+            ClientPlayNetworking.registerGlobalReceiver(HorizonReceiptPayload.TYPE, (payload, context) -> { });
             ClientPlayNetworking.registerGlobalReceiver(HorizonStylesPayload.TYPE, (payload, context) -> HorizonStyles.putClient(payload.styles()));
             ClientTickEvents.END_CLIENT_TICK.register(ClientHorizonReceiver::tick);
             // Tells the server when Voxy's data for it was deleted, so it sends everything again
