@@ -729,8 +729,10 @@ public final class HorizonStyles {
         for (TreeCandidate c : found) {
             totalCount += c.expectedPerChunk;
         }
+        // Pick the trees that shape the view from afar: number times height, so that many bushes don't beat fewer big
+        // trees; prefer real trees over mushrooms if comparable
         TreeCandidate best = found.stream()
-                .max(Comparator.comparingDouble(c -> c.shape == TREE_FUNGUS ? c.expectedPerChunk * 0.65 : c.expectedPerChunk))
+                .max(Comparator.comparingDouble(c -> c.expectedPerChunk * c.height * (c.shape == TREE_FUNGUS ? 0.65 : 1.0)))
                 .orElse(found.getFirst());
 
         int density;
@@ -765,8 +767,7 @@ public final class HorizonStyles {
                 }
                 int baseHeight = tree.trunkPlacer != null ? tree.trunkPlacer.getBaseHeight() : 5;
                 byte shape = classifyFoliage(tree.foliagePlacer, baseHeight);
-                int height = Math.max(3, baseHeight);
-                out.add(new TreeCandidate(trunk, leaves, shape, weight, height));
+                out.add(new TreeCandidate(trunk, leaves, shape, weight, Math.max(1, baseHeight)));
             }
             return;
         }
@@ -787,11 +788,11 @@ public final class HorizonStyles {
             return;
         }
         if (config instanceof RandomFeatureConfiguration sel) {
-            double remaining = 1.0;
+            double remaining = 1.0; // Minecraft tries one after the other: each chance only counts if none before it hit
             for (WeightedPlacedFeature wf : sel.features()) {
                 double p = Math.clamp(wf.chance(), 0.0f, 1.0f);
-                collectTrees(wf.feature().value().feature().value(), weight * p, out, jsonOps, random, depth + 1);
-                remaining -= p;
+                collectTrees(wf.feature().value().feature().value(), weight * remaining * p, out, jsonOps, random, depth + 1);
+                remaining *= 1.0 - p;
             }
             if (remaining > 0.01) {
                 collectTrees(sel.defaultFeature().value().feature().value(), weight * remaining, out, jsonOps, random, depth + 1);
