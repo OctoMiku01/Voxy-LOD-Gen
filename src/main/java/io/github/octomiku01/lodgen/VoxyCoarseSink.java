@@ -6,10 +6,10 @@ import java.util.Map;
 import java.util.Set;
 import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.locks.Lock;
 import me.cortex.voxy.common.world.WorldEngine;
 import me.cortex.voxy.common.world.WorldSection;
 import me.cortex.voxy.common.world.other.Mapper;
-import me.cortex.voxy.common.world.service.VoxelIngestService;
 import me.cortex.voxy.commonImpl.WorldIdentifier;
 import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
@@ -20,7 +20,6 @@ import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.biome.Biomes;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.state.BlockState;
-import net.minecraft.world.level.chunk.LevelChunkSection;
 import org.jetbrains.annotations.Nullable;
 
 /**
@@ -30,19 +29,19 @@ import org.jetbrains.annotations.Nullable;
  * <p>
  * Driven by server-analysed {@link HorizonStyles.DimensionStyles} (supporting modded biomes, custom dimensions,
  * elevation bands, procedural trees/fungi with slope checks, floating-island undersides, and Nether caverns), with a
- * built-in Vanilla fallback if styles have not arrived yet. Never overwrites octants that already hold finer data.
+ * built-in Vanilla fallback if styles have not arrived yet. Never overwrites real chunks ({@link RealChunks}).
  */
 public final class VoxyCoarseSink implements CoarseSink {
     private static final int MAX_ACTIVE_SECTIONS = 4096;
     private static final int FILLER_DEPTH = 3;
     private static final int DEFAULT_END_UNDERSIDE = 20;
     private static final int BEDROCK_THICKNESS = 4;
+    private static final int UNCHANGED = Integer.MIN_VALUE;
     private static final Object[] SECTION_LOCKS = createSectionLocks();
     /**
-     * Tracks synthetic Horizon-seeded sibling sections (L0..L3) per {@link WorldEngine} that have not yet received
-     * any real chunk via {@code WorldUpdater}. Lets finer Horizon passes (L3 -&gt; L2 -&gt; L1) upgrade earlier coarse
-     * L4/L3/L2 placeholders in-place instead of freezing 16x16 cubes along loaded chunk edges, and frees automatically
-     * when a world/dimension closes.
+     * Sections (L1..L3) per {@link WorldEngine} that were only enlarged from a coarser level so far. Lets finer Horizon
+     * passes (L3 -&gt; L2 -&gt; L1) upgrade them in-place until their own pass writes them. Says nothing about real
+     * chunks, see {@link RealChunks}.
      */
     private static final Map<WorldEngine, Set<Long>> SEEDED_BY_ENGINE =
             Collections.synchronizedMap(new WeakHashMap<>());
@@ -89,66 +88,12 @@ public final class VoxyCoarseSink implements CoarseSink {
         return SECTION_LOCKS[h & 255];
     }
 
-    /**
-     * Clears any stale Horizon voxels lingering above a newly ingested real/Terrain chunk column ({@code fromSectionY}
-     * .. {@code maxSectionY}) so tall Horizon estimates never stay floating above shorter real terrain.
-     * <p>
-     * Uses a single hot-cached {@code L4} section lookup (covering 512 blocks vertically across 1,024 chunks) so chunks
-     * with no overhanging Horizon peaks return in nanoseconds without triggering Voxy disk misses.
-     */
-    public static void clearSkyAbove(
-            WorldIdentifier world, int cx, int cz, int fromSectionY, int maxSectionY, LevelChunkSection emptyAir) {
-        if (fromSectionY > maxSectionY) {
-            return;
-        }
-        WorldEngine engine = world.getOrCreateEngine();
-        if (engine == null || !engine.isLive()) {
-            return;
-        }
-        engine.acquireRef();
-        try {
-            if (!engine.isLive()) {
-                return;
-            }
-            int sx4 = cx >> 5;
-            int sz4 = cz >> 5;
-            int xz = ((cz & 31) << 5) | (cx & 31);
-            int sy4Start = fromSectionY >> 5;
-            int sy4End = maxSectionY >> 5;
-            for (int sy4 = sy4Start; sy4 <= sy4End; sy4++) {
-                WorldSection l4 = engine.acquireIfExists(WorldEngine.MAX_LOD_LAYER, sx4, sy4, sz4);
-                if (l4 == null) {
-                    continue;
-                }
-                try {
-                    long[] data = l4._unsafeGetRawDataArray();
-                    int baseSy = sy4 << 5;
-                    int lo = Math.max(fromSectionY, baseSy);
-                    int hi = Math.min(maxSectionY, baseSy + 31);
-                    for (int sy = lo; sy <= hi; sy++) {
-                        int vy = sy - baseSy;
-                        boolean solid = !Mapper.isAir(data[(vy << 10) | xz]);
-                        if (!solid && sy == fromSectionY && vy > 0) {
-                            // Catch L1..L3 peaks that were up to 1 sub-chunk taller than L4's coarse voxel
-                            solid = !Mapper.isAir(data[((vy - 1) << 10) | xz]);
-                        }
-                        if (solid) {
-                            VoxelIngestService.rawIngest(engine, emptyAir, cx, sy, cz, null, LodChunk.FULL_SKY_LIGHT);
-                        }
-                    }
-                } finally {
-                    l4.release();
-                }
-            }
-        } finally {
-            engine.releaseRef();
-        }
-    }
-
     private final Level level;
     private final WorldIdentifier world;
     private final int minY;
     private final int maxY;
+    /** Highest block under a ceiling: the Nether's roof is far below the top of its build height */
+    private final int roofY;
     private volatile @Nullable HorizonStyles.DimensionStyles fixedStyles;
     private volatile @Nullable MapperCache mapperCache;
 
@@ -184,6 +129,7 @@ public final class VoxyCoarseSink implements CoarseSink {
         this.world = world;
         this.minY = level.getMinY();
         this.maxY = level.getMaxY();
+        this.roofY = Math.min(this.maxY, this.minY + level.dimensionType().logicalHeight() - 1);
     }
 
     public static @Nullable VoxyCoarseSink create(Level level) {
@@ -252,7 +198,17 @@ public final class VoxyCoarseSink implements CoarseSink {
                 cache = new MapperCache(mapper);
                 this.mapperCache = cache;
             }
-            return this.writeColumnLocked(engine, mapper, lvl, sx, sz, heights, secondaryHeights, biomes);
+            int x4 = sx >> (WorldEngine.MAX_LOD_LAYER - lvl);
+            int z4 = sz >> (WorldEngine.MAX_LOD_LAYER - lvl);
+            RealChunks real = RealChunks.of(engine);
+            real.search(engine, x4, z4, this.level.getMinSectionY(), this.level.getMaxSectionY());
+            Lock lock = real.horizonLock(x4, z4);
+            lock.lock();
+            try {
+                return this.writeColumnLocked(engine, real, mapper, lvl, sx, sz, heights, secondaryHeights, biomes);
+            } finally {
+                lock.unlock();
+            }
         } finally {
             engine.releaseRef();
         }
@@ -311,6 +267,7 @@ public final class VoxyCoarseSink implements CoarseSink {
 
     private IntArrayList writeColumnLocked(
             WorldEngine engine,
+            RealChunks real,
             Mapper mapper,
             int lvl,
             int sx,
@@ -318,6 +275,10 @@ public final class VoxyCoarseSink implements CoarseSink {
             int[] heights,
             @Nullable int[] secondaryHeights,
             Holder<Biome>[] biomes) {
+        boolean[] realCol = real.columnsOf(lvl, sx, sz);
+        if (RealChunks.all(realCol)) {
+            return new IntArrayList();
+        }
         HorizonStyles.DimensionStyles styles = this.activeStyles();
         byte mode = styles != null ? styles.mode()
                 : this.level.dimensionType().hasCeiling() ? HorizonStyles.MODE_CEILING
@@ -371,7 +332,7 @@ public final class VoxyCoarseSink implements CoarseSink {
                 ground[idx] = g;
                 if (mode == HorizonStyles.MODE_CEILING) {
                     lowest = this.minY;
-                    highest = this.maxY;
+                    highest = this.roofY;
                 } else if (mode == HorizonStyles.MODE_FLOATING) {
                     int bottom = secondaryHeights != null ? secondaryHeights[idx] : Math.max(this.minY, h - DEFAULT_END_UNDERSIDE);
                     lowest = Math.min(lowest, Math.max(this.minY, bottom));
@@ -399,33 +360,27 @@ public final class VoxyCoarseSink implements CoarseSink {
         long litAir = Mapper.airWithLight(15);
         long darkAir = Mapper.airWithLight(0);
 
-        int syCount = maxSy - minSy + 1;
+        // Older versions filled everything above the roof with rock; only looked at where Voxy has something
+        int topSy = mode == HorizonStyles.MODE_CEILING ? this.maxY >> sectionShift : maxSy;
+        long airAboveRoof = Mapper.airWithLight(this.level.dimensionType().hasSkyLight() ? 15 : 0);
+
+        int syCount = topSy - minSy + 1;
         WorldSection[] secs = new WorldSection[syCount];
-        byte[] existingMasks = new byte[syCount];
-        boolean[] realCol = null;
         try {
             for (int i = 0; i < syCount; i++) {
                 int sy = minSy + i;
-                WorldSection sec = engine.acquire(lvl, sx, sy, sz);
-                secs[i] = sec;
-                byte mask = sec.getNonEmptyChildren();
-                existingMasks[i] = mask;
-                if (mask != 0) {
-                    byte realMask = realChildrenMask(engine, lvl, sx, sy, sz, mask);
-                    if (realMask != 0) {
-                        if (realCol == null) {
-                            realCol = new boolean[1024];
-                        }
-                        markRealColumns(sec._unsafeGetRawDataArray(), realMask, realCol);
-                    }
-                }
+                secs[i] = sy <= maxSy ? engine.acquire(lvl, sx, sy, sz) : engine.acquireIfExists(lvl, sx, sy, sz);
             }
 
             for (int i = 0; i < syCount; i++) {
                 int sy = minSy + i;
                 int baseY = sy << sectionShift;
                 WorldSection section = secs[i];
-                byte existingChildren = existingMasks[i];
+                if (section == null) {
+                    continue;
+                }
+                byte existingChildren = section.getNonEmptyChildren();
+                unmarkSeeded(engine, section.key);
                 long[] data = section._unsafeGetRawDataArray();
                 boolean nonEmpty = false;
                 boolean changed = false;
@@ -482,7 +437,7 @@ public final class VoxyCoarseSink implements CoarseSink {
                             if (g == null) {
                                 voxel = litAir;
                             } else if (mode == HorizonStyles.MODE_CEILING) {
-                                voxel = computeCeilingVoxel(y, scale, h, secH, seaLevel, g, bId, treeCanopyBottom, treeTop, hasTrunk,
+                                voxel = y > this.roofY ? airAboveRoof : computeCeilingVoxel(y, scale, h, secH, seaLevel, g, bId, treeCanopyBottom, treeTop, hasTrunk,
                                         bedrockId, fluidIsLava);
                             } else {
                                 int bottomY = mode == HorizonStyles.MODE_FLOATING
@@ -511,7 +466,7 @@ public final class VoxyCoarseSink implements CoarseSink {
                 // - Unlinked L3/L2/L1 children keep nonEmptyChildren == 0, so the next finer Horizon pass (L3/L2/L1)
                 //   cleanly overwrites them instead of freezing chunky L4/L3/L2 cubes inside L0.
                 if (lvl > 0 && existingChildren != 0) {
-                    this.seedUnlinkedChildren(engine, section, lvl, sx, sy, sz, data, existingChildren, realCol);
+                    this.seedUnlinkedChildren(engine, real, section, lvl, sx, sy, sz, data, existingChildren);
                 }
                 if (nonEmpty) {
                     writtenYs.add(sy);
@@ -527,59 +482,15 @@ public final class VoxyCoarseSink implements CoarseSink {
         return writtenYs;
     }
 
-    /** Filters {@code existingChildren} down to children that hold real chunks (not synthetic Horizon placeholders). */
-    private static byte realChildrenMask(WorldEngine engine, int parentLvl, int px, int py, int pz, byte existingChildren) {
-        if (parentLvl <= 0 || existingChildren == 0) {
-            return existingChildren;
-        }
-        int childLvl = parentLvl - 1;
-        byte realMask = 0;
-        for (int childIdx = 0; childIdx < 8; childIdx++) {
-            int bit = 1 << childIdx;
-            if ((existingChildren & bit) == 0) {
-                continue;
-            }
-            int cx = (px << 1) | (childIdx & 1);
-            int cz = (pz << 1) | ((childIdx >> 1) & 1);
-            int cy = (py << 1) | ((childIdx >> 2) & 1);
-            if (!isSeeded(engine, WorldEngine.getWorldSectionId(childLvl, cx, cy, cz))) {
-                realMask |= (byte) bit;
-            }
-        }
-        return realMask;
-    }
-
-    private static void markRealColumns(long[] data, byte existingChildren, boolean[] realCol) {
-        for (int vz = 0; vz < 32; vz++) {
-            int octZ = (vz >> 4) << 1;
-            int row = vz << 5;
-            for (int vx = 0; vx < 32; vx++) {
-                int idx2d = row + vx;
-                if (realCol[idx2d]) {
-                    continue;
-                }
-                int octXZ = ((vx >> 4) & 1) | octZ;
-                for (int vy = 0; vy < 32; vy++) {
-                    int childBit = 1 << (octXZ | ((vy >> 4) << 2));
-                    if ((existingChildren & childBit) != 0 && !Mapper.isAir(data[(vy << 10) | idx2d])) {
-                        realCol[idx2d] = true;
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
     /**
      * When real/Vanilla chunks were already ingested before this coarse horizon section was written, the parent
      * section already has {@code existingChildren != 0}, so Voxy hides it and renders only linked children. Seed and
-     * link every missing solid direct child octant (0..7, 1 level down only, no recursion) while strictly skipping any
-     * XZ column that already holds real terrain at any Y. Because unlinked L3/L2/L1 siblings retain
-     * {@code nonEmptyChildren == 0}, the next finer Horizon pass cleanly replaces them without freezing coarse cubes.
+     * link every missing solid direct child octant (0..7, 1 level down only, no recursion) while strictly skipping the
+     * columns of real chunks. Around those, L0 sections get this pass's detail too: there is no finer pass for them.
      */
     private void seedUnlinkedChildren(
-            WorldEngine engine, WorldSection parent, int parentLvl, int px, int py, int pz,
-            long[] parentData, byte existingChildren, boolean @Nullable [] parentRealCol) {
+            WorldEngine engine, RealChunks real, WorldSection parent, int parentLvl, int px, int py, int pz,
+            long[] parentData, byte existingChildren) {
         int childLvl = parentLvl - 1;
         boolean anyLinked = false;
         for (int q = 0; q < 4; q++) {
@@ -588,57 +499,9 @@ public final class VoxyCoarseSink implements CoarseSink {
             int cx = (px << 1) | ox;
             int cz = (pz << 1) | oz;
 
-            // Build existing-real-column mask from parentRealCol + already-linked children in this quadrant ONLY
-            // (zero acquireIfExists misses against Voxy storage).
-            boolean[] existingCol = null;
-            if (parentRealCol != null) {
-                for (int pzLocal = 0; pzLocal < 16; pzLocal++) {
-                    int pRow = ((oz << 4) + pzLocal) << 5;
-                    int dz0 = pzLocal << 1;
-                    for (int pxLocal = 0; pxLocal < 16; pxLocal++) {
-                        if (parentRealCol[pRow + (ox << 4) + pxLocal]) {
-                            if (existingCol == null) {
-                                existingCol = new boolean[1024];
-                            }
-                            int dx0 = pxLocal << 1;
-                            existingCol[(dz0 << 5) | dx0] = true;
-                            existingCol[(dz0 << 5) | (dx0 + 1)] = true;
-                            existingCol[((dz0 + 1) << 5) | dx0] = true;
-                            existingCol[((dz0 + 1) << 5) | (dx0 + 1)] = true;
-                        }
-                    }
-                }
-            }
-            for (int oy = 0; oy < 2; oy++) {
-                int childIdx = q | (oy << 2);
-                if ((existingChildren & (1 << childIdx)) == 0) {
-                    continue;
-                }
-                int cy = (py << 1) | oy;
-                if (isSeeded(engine, WorldEngine.getWorldSectionId(childLvl, cx, cy, cz))) {
-                    continue;
-                }
-                WorldSection linked = engine.acquireIfExists(childLvl, cx, cy, cz);
-                if (linked == null) {
-                    continue;
-                }
-                try {
-                    long[] linkedData = linked._unsafeGetRawDataArray();
-                    for (int dz = 0; dz < 32; dz++) {
-                        int row = dz << 5;
-                        for (int dx = 0; dx < 32; dx++) {
-                            int idx2d = row + dx;
-                            if ((existingCol == null || !existingCol[idx2d]) && columnHasSolid(linkedData, dx, dz)) {
-                                if (existingCol == null) {
-                                    existingCol = new boolean[1024];
-                                }
-                                existingCol[idx2d] = true;
-                            }
-                        }
-                    }
-                } finally {
-                    linked.release();
-                }
+            boolean[] existingCol = real.columnsOf(childLvl, cx, cz);
+            if (RealChunks.all(existingCol)) {
+                continue;
             }
 
             for (int oy = 0; oy < 2; oy++) {
@@ -646,7 +509,7 @@ public final class VoxyCoarseSink implements CoarseSink {
                 int cy = (py << 1) | oy;
                 long childKey = WorldEngine.getWorldSectionId(childLvl, cx, cy, cz);
                 boolean alreadyLinked = (existingChildren & (1 << childIdx)) != 0;
-                boolean upgradeSeeded = alreadyLinked && isSeeded(engine, childKey);
+                boolean upgradeSeeded = alreadyLinked && (childLvl == 0 || isSeeded(engine, childKey));
                 if (alreadyLinked && !upgradeSeeded) {
                     continue;
                 }
@@ -659,20 +522,15 @@ public final class VoxyCoarseSink implements CoarseSink {
                     boolean readyToLink = false;
                     synchronized (sectionLock(childLvl, cx, cy, cz)) {
                         if (upgradeSeeded) {
-                            // Double-check under the same lock WorldUpdaterMixin uses before writing a real chunk
-                            if (isSeeded(engine, child.key)) {
-                                if (childLvl == 0) {
-                                    int delta = replaceMaskedColumnsDelta(parentData, ox << 4, oy << 4, oz << 4, dst, existingCol);
-                                    if (delta != 0) {
-                                        child.addNonEmptyBlockCount(delta);
-                                    }
-                                    boolean l0StateChanged = child.updateLvl0State();
-                                    engine.markDirty(child, WorldEngine.UPDATE_TYPE_BLOCK_BIT
-                                            | (l0StateChanged ? WorldEngine.UPDATE_TYPE_CHILD_EXISTENCE_BIT : 0), 0x3F);
-                                } else {
-                                    replaceMaskedColumnsDelta(parentData, ox << 4, oy << 4, oz << 4, dst, existingCol);
-                                    engine.markDirty(child, WorldEngine.UPDATE_TYPE_BLOCK_BIT, 0x3F);
+                            int delta = replaceMaskedColumnsDelta(parentData, ox << 4, oy << 4, oz << 4, dst, existingCol);
+                            if (delta != UNCHANGED) {
+                                boolean l0StateChanged = false;
+                                if (childLvl == 0 && delta != 0) {
+                                    child.addNonEmptyBlockCount(delta);
+                                    l0StateChanged = child.updateLvl0State();
                                 }
+                                engine.markDirty(child, WorldEngine.UPDATE_TYPE_BLOCK_BIT
+                                        | (l0StateChanged ? WorldEngine.UPDATE_TYPE_CHILD_EXISTENCE_BIT : 0), 0x3F);
                             }
                         } else {
                             if (child.getNonEmptyChildren() == 0 && !hasAnySolid(dst)) {
@@ -683,7 +541,9 @@ public final class VoxyCoarseSink implements CoarseSink {
                                         child.addNonEmptyBlockCount(addedNonAir);
                                         l0StateChanged = child.updateLvl0State();
                                     }
-                                    markSeeded(engine, child.key);
+                                    if (childLvl > 0) {
+                                        markSeeded(engine, child.key);
+                                    }
                                     engine.markDirty(child, WorldEngine.UPDATE_TYPE_BLOCK_BIT
                                             | (l0StateChanged ? WorldEngine.UPDATE_TYPE_CHILD_EXISTENCE_BIT : 0), 0x3F);
                                 }
@@ -738,10 +598,11 @@ public final class VoxyCoarseSink implements CoarseSink {
         return false;
     }
 
-    /** Replaces all unmasked columns of a previously Horizon-seeded sibling section, returning {@code newNonAir - oldNonAir}. */
+    /** Replaces all unmasked columns of a previously Horizon-seeded sibling section, returning {@code newNonAir - oldNonAir}, or {@link #UNCHANGED}. */
     private static int replaceMaskedColumnsDelta(
             long[] src, int ox, int oy, int oz, long[] dst, boolean @Nullable [] existingCol) {
         int delta = 0;
+        boolean changed = false;
         for (int dz = 0; dz < 32; dz++) {
             int srcZ = (oz + (dz >> 1)) << 5;
             int dstZ = dz << 5;
@@ -759,13 +620,14 @@ public final class VoxyCoarseSink implements CoarseSink {
                     int i1 = (dy0 + 1024) | dstXZ;
                     int oldSolid0 = Mapper.isAir(dst[i0]) ? 0 : 1;
                     int oldSolid1 = Mapper.isAir(dst[i1]) ? 0 : 1;
+                    changed |= dst[i0] != v || dst[i1] != v;
                     dst[i0] = v;
                     dst[i1] = v;
                     delta += (newSolid - oldSolid0) + (newSolid - oldSolid1);
                 }
             }
         }
-        return delta;
+        return changed ? delta : UNCHANGED;
     }
 
     private static int upsampleMaskedColumnsCount(
@@ -930,7 +792,7 @@ public final class VoxyCoarseSink implements CoarseSink {
             int y, int scale, int floorY, int ceilingY, int seaLevel, Ground g, int biomeId,
             int treeCanopyBottom, int treeTop, boolean hasTrunk, int bedrockId, boolean fluidIsLava) {
         int voxelTop = y + scale;
-        if (y < this.minY + BEDROCK_THICKNESS || voxelTop > this.maxY - BEDROCK_THICKNESS + 1) {
+        if (y < this.minY + BEDROCK_THICKNESS || voxelTop > this.roofY - BEDROCK_THICKNESS + 1) {
             return Mapper.composeMappingId((byte) 0, bedrockId, biomeId);
         }
         boolean hasCavern = ceilingY > floorY;

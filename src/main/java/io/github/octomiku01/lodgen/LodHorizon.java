@@ -56,6 +56,8 @@ final class LodHorizon {
     /** Shared in-memory LRU cache of sampled 32 x 32 coarse grids across all players (~64 MB max) */
     private static final int MAX_CACHED_GRIDS = 8192;
     private static final int FORMAT = 2;
+    /** Dimensions with a ceiling are built again once: up to 0.5.15 / 0.4.25 there was rock above it */
+    private static final int FORMAT_CEILING = 3;
     private static final long SAVE_INTERVAL_MILLIS = 60_000;
     private static final int MAX_LOGGED_ERRORS = 10;
     private static final int MAX_RECEIPTS = 4096;
@@ -105,6 +107,7 @@ final class LodHorizon {
     private static final class Watcher {
         final ResourceKey<Level> dimension;
         final Path file;
+        final int format;
         /** Completed parent/section keys per level (indices 1..4); guarded by LodHorizon */
         final LongOpenHashSet[] done = new LongOpenHashSet[5];
         /** Failed in this walk; the next walk tries them again */
@@ -138,15 +141,16 @@ final class LodHorizon {
             return this.lastRefill == 0 ? most : Math.min(most, this.tokens + (now - this.lastRefill) * limit / 1000.0);
         }
 
-        Watcher(ResourceKey<Level> dimension, Path file) {
+        Watcher(ResourceKey<Level> dimension, Path file, int format) {
             this.dimension = dimension;
             this.file = file;
+            this.format = format;
             for (int lvl = 1; lvl <= 4; lvl++) {
                 this.done[lvl] = new LongOpenHashSet();
                 this.failed[lvl] = new LongOpenHashSet();
                 this.sent[lvl] = new LongOpenHashSet();
             }
-            load(file, this.done);
+            load(file, format, this.done);
         }
 
         void resetWalk(int chunkX, int chunkZ) {
@@ -828,16 +832,17 @@ final class LodHorizon {
                     Identifier id = key.identifier();
                     Path root = target.level().getServer().getWorldPath(LevelResource.ROOT).resolve("lodgen").resolve("horizon");
                     Path folder = target.host() ? root : root.resolve("players").resolve(target.id().toString());
-                    return new Watcher(key, folder.resolve(id.getNamespace()).resolve(id.getPath() + ".bin"));
+                    return new Watcher(key, folder.resolve(id.getNamespace()).resolve(id.getPath() + ".bin"),
+                            target.level().dimensionType().hasCeiling() ? FORMAT_CEILING : FORMAT);
                 });
     }
 
-    private static void load(Path file, LongOpenHashSet[] done) {
+    private static void load(Path file, int format, LongOpenHashSet[] done) {
         if (!Files.exists(file)) {
             return;
         }
         try (DataInputStream in = new DataInputStream(new BufferedInputStream(new GZIPInputStream(Files.newInputStream(file))))) {
-            if (in.readInt() != FORMAT) {
+            if (in.readInt() != format) {
                 return;
             }
             for (int lvl = 1; lvl <= 4; lvl++) {
@@ -860,19 +865,19 @@ final class LodHorizon {
         for (Map<ResourceKey<Level>, Watcher> byDimension : this.watchers.values()) {
             for (Watcher watcher : byDimension.values()) {
                 if (watcher.unsaved) {
-                    save(watcher.file, watcher.done);
+                    save(watcher.file, watcher.format, watcher.done);
                     watcher.unsaved = false;
                 }
             }
         }
     }
 
-    private static void save(Path file, LongOpenHashSet[] done) {
+    private static void save(Path file, int format, LongOpenHashSet[] done) {
         try {
             Files.createDirectories(file.getParent());
             Path temp = file.resolveSibling(file.getFileName() + ".tmp");
             try (DataOutputStream out = new DataOutputStream(new BufferedOutputStream(new GZIPOutputStream(Files.newOutputStream(temp))))) {
-                out.writeInt(FORMAT);
+                out.writeInt(format);
                 for (int lvl = 1; lvl <= 4; lvl++) {
                     out.writeInt(done[lvl].size());
                     for (LongIterator it = done[lvl].iterator(); it.hasNext(); ) {

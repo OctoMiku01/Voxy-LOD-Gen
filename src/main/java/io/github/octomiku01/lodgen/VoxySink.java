@@ -1,9 +1,7 @@
 package io.github.octomiku01.lodgen;
 
-import me.cortex.voxy.common.world.service.VoxelIngestService;
 import me.cortex.voxy.commonImpl.WorldIdentifier;
 import net.minecraft.server.level.ServerLevel;
-import net.minecraft.world.level.chunk.LevelChunkSection;
 import org.jetbrains.annotations.Nullable;
 
 /**
@@ -12,13 +10,11 @@ import org.jetbrains.annotations.Nullable;
  */
 public final class VoxySink implements LodSink {
     private final WorldIdentifier world;
-    private final int maxSectionY;
-    private final LevelChunkSection emptyAirSection;
+    private final ServerLevel level;
 
     private VoxySink(WorldIdentifier world, ServerLevel level) {
         this.world = world;
-        this.maxSectionY = level.getMaxSectionY();
-        this.emptyAirSection = new LevelChunkSection(level.palettedContainerFactory());
+        this.level = level;
     }
 
     static @Nullable LodSink create(ServerLevel level) {
@@ -28,19 +24,8 @@ public final class VoxySink implements LodSink {
 
     @Override
     public boolean accept(LodChunk chunk) {
-        boolean[] accepted = {true};
-        int[] highestY = {Integer.MIN_VALUE};
-        chunk.forEachSection((sectionY, section, skyLight, blockLight) -> {
-            if (sectionY > highestY[0]) {
-                highestY[0] = sectionY;
-            }
-            if (accepted[0] && !VoxelIngestService.rawIngest(this.world, section, chunk.x, sectionY, chunk.z, blockLight, skyLight)) {
-                accepted[0] = false;
-            }
-        });
-        if (accepted[0] && highestY[0] != Integer.MIN_VALUE) {
-            VoxyCoarseSink.clearSkyAbove(this.world, chunk.x, chunk.z, highestY[0] + 1, this.maxSectionY, this.emptyAirSection);
-        }
-        return accepted[0];
+        RealChunkIngest ingest = new RealChunkIngest(this.level, this.world, chunk.x, chunk.z);
+        chunk.forEachSection(ingest);
+        return ingest.finish();
     }
 }
