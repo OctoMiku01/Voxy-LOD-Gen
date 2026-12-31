@@ -1,44 +1,42 @@
 package io.github.octomiku01.lodgen.client;
 
-import io.github.octomiku01.lodgen.CoarseSink;
-import io.github.octomiku01.lodgen.LodChunk;
+import io.github.octomiku01.lodgen.HorizonReceiptPayload;
 import io.github.octomiku01.lodgen.LodCoarseHorizonPayload;
 import io.github.octomiku01.lodgen.LodGen;
-import io.github.octomiku01.lodgen.LodHorizonBuilder;
-import io.github.octomiku01.lodgen.LodHorizonPayload;
 import io.github.octomiku01.lodgen.VoxyCoarseSink;
-import io.github.octomiku01.lodgen.VoxySink;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Queue;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.LinkedBlockingQueue;
-import me.cortex.voxy.common.world.service.VoxelIngestService;
 import me.cortex.voxy.commonImpl.WorldIdentifier;
+import net.fabricmc.fabric.api.client.networking.v1.ClientPlayNetworking;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.multiplayer.ClientLevel;
 import org.jetbrains.annotations.Nullable;
 
 /**
- * Receives horizon data from the server and writes it to Voxy on a background thread. Handles both the new coarse
- * section-level horizon ({@link LodCoarseHorizonPayload}, written directly to Voxy L1..L4 via {@link VoxyCoarseSink})
- * and legacy chunk-level samples ({@link LodHorizonPayload}) for compatibility. Only loaded when Voxy is installed.
+ * Receives the horizon from the server ({@link LodCoarseHorizonPayload}), writes it straight to Voxy's levels L1 to L4
+ * with {@link VoxyCoarseSink} on a background thread and confirms what Voxy took ({@link HorizonReceiptPayload}).
+ * Whatever is dropped here is not confirmed, so the server sends it again the next time the player comes. Only loaded
+ * when Voxy is installed.
  */
 final class ClientHorizonReceiver {
     private static final int MAX_QUEUED = 200_000;
-    private static final int MAX_VOXY_BACKLOG = 10_000;
+    private static final int MAX_PENDING = 10_000;
 
-    private sealed interface Work permits LegacyWork, CoarseWork {
-        ClientLevel level();
+    private record Work(ClientLevel level, LodCoarseHorizonPayload payload) {
     }
 
-    private record LegacyWork(ClientLevel level, WorldIdentifier world, LodHorizonPayload.Chunk chunk) implements Work {
-    }
-
-    private record CoarseWork(ClientLevel level, int lodLevel, List<CoarseSink.Column> columns) implements Work {
+    private record Written(ClientLevel level, HorizonReceiptPayload.Entry entry) {
     }
 
     private static final LinkedBlockingQueue<Work> QUEUE = new LinkedBlockingQueue<>(MAX_QUEUED);
-    private static final ArrayDeque<LodHorizonPayload> PENDING_LEGACY = new ArrayDeque<>();
-    private static final ArrayDeque<LodCoarseHorizonPayload> PENDING_COARSE = new ArrayDeque<>();
+    /** What came before Voxy was ready; client thread only */
+    private static final ArrayDeque<LodCoarseHorizonPayload> PENDING = new ArrayDeque<>();
+    /** What Voxy took and the server does not know yet */
+    private static final Queue<Written> WRITTEN = new ConcurrentLinkedQueue<>();
     private static volatile int built;
     private static @Nullable Thread thread;
 
@@ -46,32 +44,23 @@ final class ClientHorizonReceiver {
     }
 
     // Client thread
-    static void receive(LodHorizonPayload payload, Minecraft client) {
-        if (!PENDING_LEGACY.isEmpty() || !queueLegacy(payload, client)) {
-            PENDING_LEGACY.addLast(payload);
-        }
-    }
-
-    // Client thread
-    static void receiveCoarse(LodCoarseHorizonPayload payload, Minecraft client) {
-        if (!PENDING_COARSE.isEmpty() || !queueCoarse(payload, client)) {
-            PENDING_COARSE.addLast(payload);
+    static void receive(LodCoarseHorizonPayload payload, Minecraft client) {
+        if ((!PENDING.isEmpty() || !queue(payload, client)) && PENDING.size() < MAX_PENDING) {
+            PENDING.addLast(payload);
         }
     }
 
     static void tick(Minecraft client) {
-        while (!PENDING_COARSE.isEmpty() && queueCoarse(PENDING_COARSE.peekFirst(), client)) {
-            PENDING_COARSE.pollFirst();
+        while (!PENDING.isEmpty() && queue(PENDING.peekFirst(), client)) {
+            PENDING.pollFirst();
         }
-        while (!PENDING_LEGACY.isEmpty() && queueLegacy(PENDING_LEGACY.peekFirst(), client)) {
-            PENDING_LEGACY.pollFirst();
-        }
+        confirm(client);
     }
 
     static void clear() {
-        PENDING_COARSE.clear();
-        PENDING_LEGACY.clear();
+        PENDING.clear();
         QUEUE.clear();
+        WRITTEN.clear();
         built = 0;
     }
 
@@ -83,7 +72,28 @@ final class ClientHorizonReceiver {
         return QUEUE.size();
     }
 
-    private static boolean queueCoarse(LodCoarseHorizonPayload payload, Minecraft client) {
+    private static void confirm(Minecraft client) {
+        if (WRITTEN.isEmpty() || client.level == null) {
+            return;
+        }
+        List<HorizonReceiptPayload.Entry> entries = new ArrayList<>();
+        while (entries.size() < HorizonReceiptPayload.MAX_ENTRIES) {
+            Written written = WRITTEN.poll();
+            if (written == null) {
+                break;
+            }
+            // Written just before the player left: this may be another server already
+            if (written.level() == client.level) {
+                entries.add(written.entry());
+            }
+        }
+        if (!entries.isEmpty() && ClientPlayNetworking.canSend(HorizonReceiptPayload.TYPE)) {
+            ClientPlayNetworking.send(new HorizonReceiptPayload(client.level.dimension(), entries));
+        }
+    }
+
+    /** @return false if Voxy cannot take it yet; sections of another dimension than the current one are dropped */
+    private static boolean queue(LodCoarseHorizonPayload payload, Minecraft client) {
         ClientLevel level = client.level;
         if (level == null) {
             return false;
@@ -95,28 +105,7 @@ final class ClientHorizonReceiver {
             return false;
         }
         start();
-        QUEUE.offer(new CoarseWork(level, payload.level(), payload.columns()));
-        return true;
-    }
-
-    private static boolean queueLegacy(LodHorizonPayload payload, Minecraft client) {
-        ClientLevel level = client.level;
-        if (level == null) {
-            return false;
-        }
-        if (!level.dimension().equals(payload.dimension())) {
-            return true;
-        }
-        WorldIdentifier world = WorldIdentifier.of(level);
-        if (world == null) {
-            return false;
-        }
-        start();
-        for (LodHorizonPayload.Chunk chunk : payload.chunks()) {
-            if (!QUEUE.offer(new LegacyWork(level, world, chunk))) {
-                break;
-            }
-        }
+        QUEUE.offer(new Work(level, payload));
         return true;
     }
 
@@ -131,49 +120,29 @@ final class ClientHorizonReceiver {
 
     private static void run() {
         @Nullable ClientLevel currentLevel = null;
-        @Nullable LodHorizonBuilder legacyBuilder = null;
-        @Nullable VoxyCoarseSink coarseSink = null;
+        @Nullable VoxyCoarseSink sink = null;
         try {
             while (true) {
                 Work work = QUEUE.take();
-                if (work.level() != Minecraft.getInstance().level) {
-                    continue;
-                }
                 if (work.level() != currentLevel) {
                     currentLevel = work.level();
-                    legacyBuilder = new LodHorizonBuilder(work.level());
-                    coarseSink = VoxyCoarseSink.create(work.level());
+                    sink = null;
                 }
-                if (work instanceof CoarseWork coarse) {
-                    if (coarseSink == null) {
-                        coarseSink = VoxyCoarseSink.create(coarse.level());
-                    }
-                    if (coarseSink == null) {
-                        continue;
-                    }
-                    while (coarseSink.busy() && coarse.level() == Minecraft.getInstance().level) {
-                        Thread.sleep(50);
-                    }
-                    try {
-                        if (coarseSink.writeGroup(coarse.lodLevel(), coarse.columns())) {
-                            built += coarse.columns().size();
+                LodCoarseHorizonPayload payload = work.payload();
+                try {
+                    while (work.level() == Minecraft.getInstance().level) {
+                        if (sink == null) {
+                            sink = VoxyCoarseSink.create(work.level());
                         }
-                    } catch (RuntimeException e) {
-                        LodGen.LOGGER.warn("Could not write coarse horizon L{}", coarse.lodLevel(), e);
-                    }
-                } else if (work instanceof LegacyWork legacy) {
-                    while (VoxySink.backlog() > MAX_VOXY_BACKLOG) {
+                        if (sink != null && !sink.busy() && sink.writeGroup(payload.level(), payload.columns())) {
+                            built += payload.columns().size();
+                            WRITTEN.add(new Written(work.level(), HorizonReceiptPayload.Entry.of(payload.level(), payload.columns().getFirst())));
+                            break;
+                        }
                         Thread.sleep(50);
                     }
-                    try {
-                        LodHorizonPayload.Chunk chunk = legacy.chunk();
-                        LodChunk lod = legacyBuilder.build(chunk.x(), chunk.z(), chunk.samples());
-                        lod.forEachSection((sectionY, section, skyLight, blockLight) ->
-                                VoxelIngestService.rawIngest(legacy.world(), section, chunk.x(), sectionY, chunk.z(), blockLight, skyLight));
-                        built++;
-                    } catch (RuntimeException e) {
-                        LodGen.LOGGER.warn("Could not build the horizon at chunk {}, {}", legacy.chunk().x(), legacy.chunk().z(), e);
-                    }
+                } catch (RuntimeException e) {
+                    LodGen.LOGGER.warn("Could not write coarse horizon L{}", payload.level(), e);
                 }
             }
         } catch (InterruptedException e) {

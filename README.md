@@ -122,8 +122,9 @@ What is marked "operators only" can also be allowed or denied per player or grou
 - `/lodgen pregen [radius]` (operators only) prepares what the server keeps for everyone around where it runs (the
   spawn from the console), up to `horizonRadius` or the given radius in chunks: the structures for the 3D map, then on a
   dedicated server real LODs into the cache (up to `radius` at most: with features up to `featureRadius`, terrain only
-  beyond; it warns when they would not fit into `cacheSize`), then the horizon's samples. Players get all of it at once
-  when they come, also if nobody was online while it ran.
+  beyond; it warns when they would not fit into `cacheSize`). Players get all of it at once when they come, also if
+  nobody was online while it ran. The horizon needs no preparing; the folder `lodgen/samples` in worlds from older
+  versions is not used anymore and can be deleted.
   Uses half the generation's threads and waits while it is paused or the server is slow; `/lodgen pregen stop` stops
   it, running it again goes on from there
 - `/lodgen bench [radius]` (operators only) measures how fast this computer builds LODs with features around you, with
