@@ -1374,7 +1374,7 @@ final class LodGenerator {
         int protoBudget = total;
         if (!this.paused && this.horizon != null) {
             if (this.horizon.needsPanorama()) {
-                // Panorama-first: give all configured threads to L4 horizon for a few seconds so terrain fills immediately
+                // Panorama-first: give all configured threads to the host's horizon for a few seconds so terrain fills immediately
                 horizonBudget = total;
                 protoBudget = 0;
             } else if (this.horizon.hasWork()) {
@@ -1382,9 +1382,13 @@ final class LodGenerator {
                     horizonBudget = total;
                     protoBudget = 1;
                 } else if (total >= 2) {
-                    int div = this.horizon.needsNearDetail() && total >= 6 ? 3 : 4;
+                    int div = this.horizon.needsRemotePanorama(false) ? 2 : this.horizon.needsNearDetail() && total >= 6 ? 3 : 4;
                     horizonBudget = Math.max(1, total / div);
                     protoBudget = total - horizonBudget;
+                } else if (this.horizon.needsRemotePanorama(true)) {
+                    // A single thread takes turns: while the player's limit is used up, it builds LODs
+                    horizonBudget = 1;
+                    protoBudget = 0;
                 }
             }
         }
