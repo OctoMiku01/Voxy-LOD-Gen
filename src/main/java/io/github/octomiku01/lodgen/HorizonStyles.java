@@ -5,8 +5,10 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.mojang.serialization.JsonOps;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -57,6 +59,7 @@ import net.minecraft.world.level.levelgen.feature.foliageplacers.SpruceFoliagePl
 import net.minecraft.world.level.levelgen.feature.stateproviders.BlockStateProvider;
 import net.minecraft.world.level.levelgen.placement.PlacedFeature;
 import net.minecraft.world.level.levelgen.placement.PlacementModifier;
+import net.minecraft.world.level.levelgen.synth.NormalNoise;
 import org.jetbrains.annotations.Nullable;
 
 /**
@@ -85,6 +88,9 @@ public final class HorizonStyles {
     public static final int FLAG_FROZEN_WATER = 4;
 
     public static final int NO_HIGH_BAND = Integer.MAX_VALUE;
+
+    /** Average thickness of the surface layer in Minecraft's surface rules */
+    private static final int SURFACE_DEPTH = 3;
 
     private static final Map<ResourceKey<Level>, DimensionStyles> SERVER_CACHE = new ConcurrentHashMap<>();
     private static final Map<ResourceKey<Level>, DimensionStyles> CLIENT_CACHE = new ConcurrentHashMap<>();
@@ -204,13 +210,14 @@ public final class HorizonStyles {
             }
         }
 
+        SurfaceContext surface = new SurfaceContext(minY, maxY, registries.lookupOrThrow(Registries.NOISE));
         Registry<Biome> biomeRegistry = registries.lookupOrThrow(Registries.BIOME);
         RandomSource random = RandomSource.create(0x5EED10D0L);
         Map<Holder<Biome>, BiomeStyle> map = new HashMap<>();
         boolean loggedFailure = false;
         for (Holder.Reference<Biome> holder : biomeRegistry.listElements().toList()) {
             try {
-                BiomeStyle style = analyzeBiome(holder, mode, defaultBlock, seaLevel, minY, maxY, surfaceRuleJson, jsonOps, random);
+                BiomeStyle style = analyzeBiome(holder, mode, defaultBlock, seaLevel, minY, maxY, surfaceRuleJson, surface, jsonOps, random);
                 map.put(holder, style);
             } catch (RuntimeException e) {
                 if (!loggedFailure) {
@@ -244,6 +251,7 @@ public final class HorizonStyles {
             int minY,
             int maxY,
             @Nullable JsonObject ruleJson,
+            SurfaceContext surface,
             RegistryOps<JsonElement> jsonOps,
             RandomSource random) {
         int normalY = mode == MODE_CEILING ? Math.min(maxY - 8, Math.max(minY + 16, seaLevel + 6))
@@ -251,18 +259,20 @@ public final class HorizonStyles {
                 : Math.min(maxY - 16, Math.max(minY + 16, seaLevel + 8));
         int midHighY = Math.min(maxY - 8, normalY + 44);
         int highY = Math.min(maxY - 8, normalY + 88);
-        int underwaterY = Math.max(minY + 8, seaLevel - 8);
+        // Rules treat the ground just below the water differently from the sea floor
+        boolean ocean = biome.is(BiomeTags.IS_OCEAN) || biome.is(BiomeTags.IS_DEEP_OCEAN);
+        int underwaterY = Math.max(minY + 8, seaLevel - (ocean ? 24 : 8));
 
         boolean snowy = mode == MODE_NORMAL && biome.value().coldEnoughToSnow(new BlockPos(0, Math.max(normalY, seaLevel), 0), seaLevel);
         boolean highSnowy = mode == MODE_NORMAL && biome.value().coldEnoughToSnow(new BlockPos(0, highY, 0), seaLevel);
         boolean frozenWater = mode == MODE_NORMAL && biome.value().coldEnoughToSnow(new BlockPos(0, seaLevel, 0), seaLevel);
 
-        EvalResult topRes = evalRuleJson(ruleJson, biome, normalY, 1, 32, false, snowy, seaLevel, minY, maxY, 0);
-        EvalResult fillerRes = evalRuleJson(ruleJson, biome, normalY - 2, 3, 30, false, snowy, seaLevel, minY, maxY, 0);
-        EvalResult midHighRes = evalRuleJson(ruleJson, biome, midHighY, 1, 32, false, highSnowy, seaLevel, minY, maxY, 0);
-        EvalResult highRes = evalRuleJson(ruleJson, biome, highY, 1, 32, false, highSnowy, seaLevel, minY, maxY, 0);
+        EvalResult topRes = evalRule(ruleJson, biome, normalY, 1, 32, false, snowy, seaLevel, surface);
+        EvalResult fillerRes = evalRule(ruleJson, biome, normalY - 2, 3, 30, false, snowy, seaLevel, surface);
+        EvalResult midHighRes = evalRule(ruleJson, biome, midHighY, 1, 32, false, highSnowy, seaLevel, surface);
+        EvalResult highRes = evalRule(ruleJson, biome, highY, 1, 32, false, highSnowy, seaLevel, surface);
         EvalResult waterRes = mode == MODE_NORMAL
-                ? evalRuleJson(ruleJson, biome, underwaterY, 1, 32, true, frozenWater, seaLevel, minY, maxY, 0)
+                ? evalRule(ruleJson, biome, underwaterY, 1, 32, true, frozenWater, seaLevel, surface)
                 : EvalResult.NONE;
 
         boolean badlands = topRes.badlands || fillerRes.badlands || highRes.badlands || biome.is(BiomeTags.IS_BADLANDS);
@@ -287,7 +297,8 @@ public final class HorizonStyles {
             highElevationY = highY;
         }
 
-        if (snowy && top.is(Blocks.GRASS_BLOCK)) {
+        // The rules know nothing about the snow layers that features later put on everything but ice in cold biomes
+        if (snowy && !top.is(BlockTags.ICE)) {
             top = Blocks.SNOW_BLOCK.defaultBlockState();
         }
 
@@ -406,6 +417,66 @@ public final class HorizonStyles {
         static final EvalResult BANDS = new EvalResult(Blocks.TERRACOTTA.defaultBlockState(), true);
     }
 
+    /** What the surface rules need to know about the dimension. Noise uses a fixed seed, so the world seed stays private. */
+    private static final class SurfaceContext {
+        static final int PLACES = 128;
+        final int minY;
+        final int maxY;
+        final Registry<NormalNoise.NoiseParameters> noises;
+        final Map<String, double[]> noiseValues = new HashMap<>();
+        int place;
+        boolean usedNoise;
+
+        SurfaceContext(int minY, int maxY, Registry<NormalNoise.NoiseParameters> noises) {
+            this.minY = minY;
+            this.maxY = maxY;
+            this.noises = noises;
+        }
+
+        double noise(@Nullable String id) {
+            if (id == null) {
+                return 0.0;
+            }
+            this.usedNoise = true;
+            return this.noiseValues.computeIfAbsent(id, k -> {
+                double[] values = new double[PLACES];
+                Identifier key = Identifier.tryParse(k);
+                NormalNoise.NoiseParameters parameters = key != null ? this.noises.getValue(key) : null;
+                if (parameters != null) {
+                    RandomSource random = RandomSource.create(key.hashCode());
+                    NormalNoise noise = NormalNoise.create(random, parameters);
+                    for (int i = 0; i < PLACES; i++) {
+                        values[i] = noise.getValue(random.nextInt(2_000_000) - 1_000_000, 0.0, random.nextInt(2_000_000) - 1_000_000);
+                    }
+                }
+                return values;
+            })[this.place];
+        }
+    }
+
+    private static EvalResult evalRule(
+            @Nullable JsonObject ruleJson,
+            Holder<Biome> biome,
+            int y,
+            int depthAbove,
+            int depthBelow,
+            boolean underwater,
+            boolean cold,
+            int seaLevel,
+            SurfaceContext surface) {
+        // Noise mixes several blocks within a biome: take the one most places get, not the one at noise value 0
+        Map<EvalResult, Integer> votes = new LinkedHashMap<>();
+        for (int place = 0; place < SurfaceContext.PLACES; place++) {
+            surface.place = place;
+            surface.usedNoise = false;
+            votes.merge(evalRuleJson(ruleJson, biome, y, depthAbove, depthBelow, underwater, cold, seaLevel, surface, 0), 1, Integer::sum);
+            if (!surface.usedNoise) {
+                break; // Same result everywhere
+            }
+        }
+        return Collections.max(votes.entrySet(), Map.Entry.comparingByValue()).getKey();
+    }
+
     private static EvalResult evalRuleJson(
             @Nullable JsonObject obj,
             Holder<Biome> biome,
@@ -415,8 +486,7 @@ public final class HorizonStyles {
             boolean underwater,
             boolean cold,
             int seaLevel,
-            int minY,
-            int maxY,
+            SurfaceContext surface,
             int depth) {
         if (obj == null || depth > 32) {
             return EvalResult.NONE;
@@ -436,7 +506,7 @@ public final class HorizonStyles {
                 if (seq != null && seq.isJsonArray()) {
                     for (JsonElement child : seq.getAsJsonArray()) {
                         if (child.isJsonObject()) {
-                            EvalResult res = evalRuleJson(child.getAsJsonObject(), biome, y, depthAbove, depthBelow, underwater, cold, seaLevel, minY, maxY, depth + 1);
+                            EvalResult res = evalRuleJson(child.getAsJsonObject(), biome, y, depthAbove, depthBelow, underwater, cold, seaLevel, surface, depth + 1);
                             if (res.state != null || res.badlands) {
                                 yield res;
                             }
@@ -449,8 +519,8 @@ public final class HorizonStyles {
                 JsonElement cond = obj.get("if_true");
                 JsonElement thenRun = obj.get("then_run");
                 if (cond != null && cond.isJsonObject() && thenRun != null && thenRun.isJsonObject()
-                        && evalConditionJson(cond.getAsJsonObject(), biome, y, depthAbove, depthBelow, underwater, cold, seaLevel, minY, maxY, 0)) {
-                    yield evalRuleJson(thenRun.getAsJsonObject(), biome, y, depthAbove, depthBelow, underwater, cold, seaLevel, minY, maxY, depth + 1);
+                        && evalConditionJson(cond.getAsJsonObject(), biome, y, depthAbove, depthBelow, underwater, cold, seaLevel, surface, 0)) {
+                    yield evalRuleJson(thenRun.getAsJsonObject(), biome, y, depthAbove, depthBelow, underwater, cold, seaLevel, surface, depth + 1);
                 }
                 yield EvalResult.NONE;
             }
@@ -460,14 +530,14 @@ public final class HorizonStyles {
                 if (obj.has("sources") && obj.get("sources").isJsonObject()) {
                     JsonElement modRule = obj.getAsJsonObject("sources").get(ns);
                     if (modRule != null && modRule.isJsonObject()) {
-                        EvalResult res = evalRuleJson(modRule.getAsJsonObject(), biome, y, depthAbove, depthBelow, underwater, cold, seaLevel, minY, maxY, depth + 1);
+                        EvalResult res = evalRuleJson(modRule.getAsJsonObject(), biome, y, depthAbove, depthBelow, underwater, cold, seaLevel, surface, depth + 1);
                         if (res.state != null || res.badlands) {
                             yield res;
                         }
                     }
                 }
                 if (obj.has("base") && obj.get("base").isJsonObject()) {
-                    yield evalRuleJson(obj.getAsJsonObject("base"), biome, y, depthAbove, depthBelow, underwater, cold, seaLevel, minY, maxY, depth + 1);
+                    yield evalRuleJson(obj.getAsJsonObject("base"), biome, y, depthAbove, depthBelow, underwater, cold, seaLevel, surface, depth + 1);
                 }
                 yield EvalResult.NONE;
             }
@@ -483,8 +553,7 @@ public final class HorizonStyles {
             boolean underwater,
             boolean cold,
             int seaLevel,
-            int minY,
-            int maxY,
+            SurfaceContext surface,
             int depth) {
         if (depth > 16) {
             return false;
@@ -498,7 +567,7 @@ public final class HorizonStyles {
             case "minecraft:not" -> {
                 JsonElement inv = obj.get("invert");
                 yield inv != null && inv.isJsonObject()
-                        && !evalConditionJson(inv.getAsJsonObject(), biome, y, depthAbove, depthBelow, underwater, cold, seaLevel, minY, maxY, depth + 1);
+                        && !evalConditionJson(inv.getAsJsonObject(), biome, y, depthAbove, depthBelow, underwater, cold, seaLevel, surface, depth + 1);
             }
             case "minecraft:above_preliminary_surface" -> true;
             case "minecraft:hole", "minecraft:steep" -> false;
@@ -507,7 +576,7 @@ public final class HorizonStyles {
                 String surfaceType = str(obj, "surface_type");
                 int stoneDepth = "ceiling".equals(surfaceType) ? depthBelow : depthAbove;
                 int offset = intVal(obj, "offset", 0);
-                int surfaceDepth = boolVal(obj, "add_surface_depth", false) ? 3 : 0;
+                int surfaceDepth = boolVal(obj, "add_surface_depth", false) ? SURFACE_DEPTH : 0;
                 int secondary = intVal(obj, "secondary_depth_range", 0) / 2;
                 yield stoneDepth <= 1 + offset + surfaceDepth + secondary;
             }
@@ -515,20 +584,17 @@ public final class HorizonStyles {
                 int offset = intVal(obj, "offset", 0);
                 int depthMult = intVal(obj, "surface_depth_multiplier", 0);
                 boolean addStone = boolVal(obj, "add_stone_depth", false);
-                int term = (addStone ? depthAbove : 0) + depthMult * 3;
-                int target = seaLevel + offset;
-                yield underwater ? (y + term >= target && y >= target) : (y + term >= target);
+                yield !underwater || y + (addStone ? depthAbove : 0) >= seaLevel + offset + depthMult * SURFACE_DEPTH;
             }
             case "minecraft:y_above" -> {
-                int anchorY = resolveAnchor(obj.get("anchor"), minY, maxY);
+                int anchorY = resolveAnchor(obj.get("anchor"), surface.minY, surface.maxY);
                 int depthMult = intVal(obj, "surface_depth_multiplier", 0);
                 boolean addStone = boolVal(obj, "add_stone_depth", false);
-                int extra = (addStone ? depthAbove : 0) + depthMult * 3;
-                yield y + extra >= anchorY;
+                yield y + (addStone ? depthAbove : 0) >= anchorY + depthMult * SURFACE_DEPTH;
             }
             case "minecraft:vertical_gradient" -> {
-                int trueY = resolveAnchor(obj.get("true_at_and_below"), minY, maxY);
-                int falseY = resolveAnchor(obj.get("false_at_and_above"), minY, maxY);
+                int trueY = resolveAnchor(obj.get("true_at_and_below"), surface.minY, surface.maxY);
+                int falseY = resolveAnchor(obj.get("false_at_and_above"), surface.minY, surface.maxY);
                 if (y <= trueY) {
                     yield true;
                 }
@@ -540,7 +606,8 @@ public final class HorizonStyles {
             case "minecraft:noise_threshold" -> {
                 double minT = doubleVal(obj, "min_threshold", -1.0);
                 double maxT = doubleVal(obj, "max_threshold", 1.0);
-                yield 0.0 >= minT && 0.0 <= maxT;
+                double value = surface.noise(str(obj, "noise"));
+                yield value >= minT && value <= maxT;
             }
             default -> false;
         };
