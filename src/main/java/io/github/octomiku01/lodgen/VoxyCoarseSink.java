@@ -858,18 +858,25 @@ public final class VoxyCoarseSink implements CoarseSink {
         if (density <= 0) {
             return 0;
         }
-        // At L4 (scale=16) and L3 (scale=8), scatter textured canopy blocks proportional to biome density
+        int cellShift = density < 90 ? 4 : 3; // 16x16 grid for sparse biomes, 8x8 for forests
+        // At L4 (scale=16) and L3 (scale=8), a tree is a single canopy block: L4 scatters them proportional to biome
+        // density, L3 puts them where L2 and L1 have their trees
         if (scale >= 8) {
-            long h = mix(wx >> 4, wz >> 4);
-            if (((int) (h & 0xFF)) >= density) {
-                return 0;
+            boolean tree;
+            if (scale == 8) {
+                int tcx = wx >> cellShift;
+                int tcz = wz >> cellShift;
+                long h = mix(tcx, tcz);
+                tree = hasTree(h, tcx, tcz, cellShift, density)
+                        && treeCenter(h >>> 8, tcx, cellShift) >> 3 == wx >> 3
+                        && treeCenter(h >>> 14, tcz, cellShift) >> 3 == wz >> 3;
+            } else {
+                tree = (int) (mix(wx >> 4, wz >> 4) & 0xFF) < density;
             }
-            int thickness = shape == HorizonStyles.TREE_TALL ? scale * 2 : scale;
-            return 0 | (thickness << 8);
+            return tree ? (shape == HorizonStyles.TREE_TALL ? scale * 2 : scale) << 8 : 0;
         }
         // At L1 (scale=2) and L2 (scale=4), evaluate a 2x2 neighborhood of jittered cells so tree canopies freely
         // cross cell boundaries without straight grid alleys, modulated by grove-scale density patches.
-        int cellShift = density < 90 ? 4 : 3; // 16x16 grid for sparse biomes, 8x8 for forests
         int cellSize = 1 << cellShift;
         int cellMask = cellSize - 1;
         int vx = wx + (scale >> 1);
@@ -884,7 +891,7 @@ public final class VoxyCoarseSink implements CoarseSink {
         for (int i = 0; i < 4; i++) {
             int tcx = (i & 1) == 0 ? cx : nx;
             int tcz = (i & 2) == 0 ? cz : nz;
-            int res = evalTreeCell(vx, vz, tcx, tcz, cellShift, cellMask, scale, shape, density, baseHeight);
+            int res = evalTreeCell(vx, vz, tcx, tcz, cellShift, scale, shape, density, baseHeight);
             if (res == 0) {
                 continue;
             }
@@ -901,21 +908,28 @@ public final class VoxyCoarseSink implements CoarseSink {
         return bestResult;
     }
 
-    private static int evalTreeCell(
-            int vx, int vz, int tcx, int tcz, int cellShift, int cellMask,
-            int scale, byte shape, int density, int baseHeight) {
-        long h = mix(tcx, tcz);
+    private static boolean hasTree(long h, int tcx, int tcz, int cellShift, int density) {
         // Subtle grove-scale (~32x32 block) clustering breaks uniform orchard carpets into natural clearings & clumps
         long grove = mix(tcx >> 2, tcz >> 2);
         int groveDelta = (int) (grove & 0x3F) - 34; // [-34 .. +29]
         int baseChance = cellShift == 4 ? Math.min(230, density + 35) : Math.min(220, density - 15);
-        int cellChance = Math.clamp(baseChance + groveDelta, 8, 235);
-        if (((int) (h & 0xFF)) >= cellChance) {
+        return (int) (h & 0xFF) < Math.clamp(baseChance + groveDelta, 8, 235);
+    }
+
+    /** Full-cell jitter: canopies overlap neighbors seamlessly with zero grid rows */
+    private static int treeCenter(long random, int cell, int cellShift) {
+        return (cell << cellShift) + ((int) random & (1 << cellShift) - 1);
+    }
+
+    private static int evalTreeCell(
+            int vx, int vz, int tcx, int tcz, int cellShift,
+            int scale, byte shape, int density, int baseHeight) {
+        long h = mix(tcx, tcz);
+        if (!hasTree(h, tcx, tcz, cellShift, density)) {
             return 0;
         }
-        // Full-cell jitter across [0 .. cellSize - 1]: canopies overlap neighbors seamlessly with zero grid rows
-        int centerX = (tcx << cellShift) + ((int) (h >>> 8) & cellMask);
-        int centerZ = (tcz << cellShift) + ((int) (h >>> 14) & cellMask);
+        int centerX = treeCenter(h >>> 8, tcx, cellShift);
+        int centerZ = treeCenter(h >>> 14, tcz, cellShift);
         int dx = Math.abs(vx - centerX);
         int dz = Math.abs(vz - centerZ);
         int cheb = Math.max(dx, dz);
