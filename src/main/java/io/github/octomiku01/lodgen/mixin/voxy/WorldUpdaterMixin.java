@@ -1,7 +1,11 @@
 package io.github.octomiku01.lodgen.mixin.voxy;
 
+import com.llamalad7.mixinextras.injector.wrapmethod.WrapMethod;
+import com.llamalad7.mixinextras.injector.wrapoperation.Operation;
 import io.github.octomiku01.lodgen.CoarseWorldSection;
+import io.github.octomiku01.lodgen.RealChunks;
 import io.github.octomiku01.lodgen.VoxyCoarseSink;
+import java.util.concurrent.locks.Lock;
 import me.cortex.voxy.common.voxelization.VoxelizedSection;
 import me.cortex.voxy.common.world.WorldEngine;
 import me.cortex.voxy.common.world.WorldSection;
@@ -10,9 +14,6 @@ import me.cortex.voxy.common.world.other.Mapper;
 import me.cortex.voxy.commonImpl.VoxyCommon;
 import org.spongepowered.asm.mixin.Mixin;
 import org.spongepowered.asm.mixin.Unique;
-import org.spongepowered.asm.mixin.injection.At;
-import org.spongepowered.asm.mixin.injection.Inject;
-import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
 
 /**
  * Eliminates temporary gaps and exposed underground black slabs when real L0 chunks/LODs arrive inside an area
@@ -28,38 +29,43 @@ import org.spongepowered.asm.mixin.injection.callback.CallbackInfo;
  */
 @Mixin(value = WorldUpdater.class, remap = false)
 public abstract class WorldUpdaterMixin {
-    @Unique
-    private static final ThreadLocal<Boolean> LODGEN_WAS_NEW_L0 = ThreadLocal.withInitial(() -> Boolean.FALSE);
-
-    @Inject(method = "insertUpdate", at = @At("HEAD"))
-    private static void lodgen$seedTargetChain(WorldEngine into, VoxelizedSection section, CallbackInfo ci) {
-        LODGEN_WAS_NEW_L0.set(Boolean.FALSE);
-        if (!into.isLive() || section.lvl0NonAirCount <= 0 || VoxyCommon.IS_MINE_IN_ABYSS) {
+    @WrapMethod(method = "insertUpdate")
+    private static void lodgen$insertRealSection(WorldEngine into, VoxelizedSection section, Operation<Void> original) {
+        if (!into.isLive() || VoxyCommon.IS_MINE_IN_ABYSS) {
+            original.call(into, section);
             return;
         }
+        RealChunks real = RealChunks.of(into);
+        Lock lock = real.insertLock(section.x, section.z);
+        lock.lock();
+        try {
+            real.beforeInsert(into, section.x, section.z);
+            boolean newL0 = section.lvl0NonAirCount > 0 && lodgen$seedTargetChain(into, section);
+            original.call(into, section);
+            if (section.lvl0NonAirCount == 0) {
+                // When an empty section hits an already-air L0, WorldUpdater breaks out at lvl 0 without touching
+                // L1..L4. Clear any stale Horizon voxels there so overestimated peaks never remain floating.
+                lodgen$clearAirInParents(into, section);
+            } else if (newL0) {
+                lodgen$seedMissingSiblings(into, section);
+            }
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    /** @return whether there was nothing in the L0 section yet */
+    @Unique
+    private static boolean lodgen$seedTargetChain(WorldEngine into, VoxelizedSection section) {
         int sx0 = section.x >> 1;
         int sy0 = section.y >> 1;
         int sz0 = section.z >> 1;
         WorldSection l0 = into.acquire(0, sx0, sy0, sz0);
         try {
-            // Unmark this real L0 section (and its direct parents) before WorldUpdater touches it, under the same
-            // lock used by VoxyCoarseSink, so Horizon L1 can never race while upgrading seeded placeholder siblings.
-            if (VoxyCoarseSink.isSeeded(into, l0.key)) {
-                synchronized (VoxyCoarseSink.sectionLock(0, sx0, sy0, sz0)) {
-                    VoxyCoarseSink.unmarkSeeded(into, l0.key);
-                }
-            }
-            for (int lvl = 1; lvl < WorldEngine.MAX_LOD_LAYER; lvl++) {
-                long pKey = WorldEngine.getWorldSectionId(lvl, section.x >> (lvl + 1), section.y >> (lvl + 1), section.z >> (lvl + 1));
-                if (VoxyCoarseSink.isSeeded(into, pKey)) {
-                    VoxyCoarseSink.unmarkSeeded(into, pKey);
-                }
-            }
             // Fast path: L0 is already populated (or already seeded when its first chunk arrived)
             if (l0.getNonEmptyChildren() != 0) {
-                return;
+                return false;
             }
-            LODGEN_WAS_NEW_L0.set(Boolean.TRUE);
             WorldSection[] secs = new WorldSection[WorldEngine.MAX_LOD_LAYER + 1];
             secs[0] = l0;
             try {
@@ -103,6 +109,7 @@ public abstract class WorldUpdaterMixin {
                             }
                         } else {
                             lodgen$upsampleOctant(src, ox, oy, oz, dst);
+                            VoxyCoarseSink.markSeeded(into, child.key);
                             into.markDirty(child, WorldEngine.UPDATE_TYPE_BLOCK_BIT, 0x3F);
                         }
                     }
@@ -114,6 +121,7 @@ public abstract class WorldUpdaterMixin {
                     }
                 }
             }
+            return true;
         } finally {
             l0.release();
         }
@@ -124,24 +132,8 @@ public abstract class WorldUpdaterMixin {
      * solid sibling octants (including upper Y octants above Y=64!) so Voxy hiding the parent section never exposes
      * missing neighboring or upper-half terrain.
      */
-    @Inject(method = "insertUpdate", at = @At("RETURN"))
-    private static void lodgen$seedMissingSiblings(WorldEngine into, VoxelizedSection section, CallbackInfo ci) {
-        if (!into.isLive() || VoxyCommon.IS_MINE_IN_ABYSS) {
-            LODGEN_WAS_NEW_L0.set(Boolean.FALSE);
-            return;
-        }
-        if (section.lvl0NonAirCount == 0) {
-            LODGEN_WAS_NEW_L0.set(Boolean.FALSE);
-            // When an empty sky section (from Vanilla or clearSkyAbove) hits an already-air L0, WorldUpdater breaks
-            // out at lvl 0 without touching L1..L4. Clear any stale Horizon voxels in L1..L4 for this sub-chunk so
-            // overestimated Horizon mountain peaks never remain floating above real terrain.
-            lodgen$clearAirInParents(into, section);
-            return;
-        }
-        if (!LODGEN_WAS_NEW_L0.get()) {
-            return;
-        }
-        LODGEN_WAS_NEW_L0.set(Boolean.FALSE);
+    @Unique
+    private static void lodgen$seedMissingSiblings(WorldEngine into, VoxelizedSection section) {
         for (int parentLvl = WorldEngine.MAX_LOD_LAYER; parentLvl >= 1; parentLvl--) {
             int px = section.x >> (parentLvl + 1);
             int py = section.y >> (parentLvl + 1);
@@ -180,7 +172,6 @@ public abstract class WorldUpdaterMixin {
                                         if (addedNonAir > 0) {
                                             sibling.addNonEmptyBlockCount(addedNonAir);
                                             boolean changedState = sibling.updateLvl0State();
-                                            VoxyCoarseSink.markSeeded(into, sibling.key);
                                             into.markDirty(sibling, WorldEngine.UPDATE_TYPE_BLOCK_BIT
                                                     | (changedState ? WorldEngine.UPDATE_TYPE_CHILD_EXISTENCE_BIT : 0), 0x3F);
                                             ready = true;
@@ -217,39 +208,17 @@ public abstract class WorldUpdaterMixin {
         }
     }
 
+    /** With the light of the section itself: caves and the Nether are dark */
     @Unique
     private static void lodgen$clearAirInParents(WorldEngine into, VoxelizedSection section) {
-        long litAir = Mapper.airWithLight(15);
         for (int lvl = 1; lvl <= WorldEngine.MAX_LOD_LAYER; lvl++) {
-            int sx = section.x >> (lvl + 1);
-            int sy = section.y >> (lvl + 1);
-            int sz = section.z >> (lvl + 1);
-            WorldSection sec = into.acquireIfExists(lvl, sx, sy, sz);
+            WorldSection sec = into.acquireIfExists(lvl, section.x >> (lvl + 1), section.y >> (lvl + 1), section.z >> (lvl + 1));
             if (sec == null) {
                 continue;
             }
             try {
-                int msk = (1 << (lvl + 1)) - 1;
-                int shift = 4 - lvl;
-                int dim = 1 << shift;
-                int bx = (section.x & msk) << shift;
-                int by = (section.y & msk) << shift;
-                int bz = (section.z & msk) << shift;
-                long[] data = sec._unsafeGetRawDataArray();
-                boolean cleared = false;
-                for (int dy = 0; dy < dim; dy++) {
-                    int yOff = (by + dy) << 10;
-                    for (int dz = 0; dz < dim; dz++) {
-                        int yzOff = yOff | ((bz + dz) << 5) | bx;
-                        for (int dx = 0; dx < dim; dx++) {
-                            if (!Mapper.isAir(data[yzOff + dx])) {
-                                data[yzOff + dx] = litAir;
-                                cleared = true;
-                            }
-                        }
-                    }
-                }
-                if (cleared) {
+                if (RealChunks.hasSolid(sec._unsafeGetRawDataArray(), lvl, section.x, section.y, section.z)) {
+                    WorldUpdater.insertSectionLvlIntoWorld(section, sec);
                     into.markDirty(sec, WorldEngine.UPDATE_TYPE_BLOCK_BIT, 0x3F);
                 }
             } finally {
