@@ -413,6 +413,10 @@ public final class VoxyCoarseSink implements CoarseSink {
                                 case HorizonStyles.MODE_FLOATING -> h > this.minY && !isSteep(heights, vx, vz, scale);
                                 default -> (!hasFluid || h >= seaLevel) && !isSteep(heights, vx, vz, scale);
                             };
+                            // In badlands, trees only grow on the plateau above the bare sand
+                            if (g.badlands && g.highElevationY != HorizonStyles.NO_HIGH_BAND && h < g.highElevationY) {
+                                allowTree = false;
+                            }
                             if (allowTree) {
                                 int wx = originX + (vx << lvl);
                                 int treeInfo = treeColumn(wx, wz, scale, g.treeShape, g.treeDensity, g.treeHeight);
@@ -858,7 +862,7 @@ public final class VoxyCoarseSink implements CoarseSink {
         if (density <= 0) {
             return 0;
         }
-        int cellShift = density < 90 ? 4 : 3; // 16x16 grid for sparse biomes, 8x8 for forests
+        int cellShift = density < HorizonStyles.SPARSE_DENSITY ? 4 : 3; // 16x16 grid for sparse biomes, 8x8 for forests
         // At L4 (scale=16) and L3 (scale=8), a tree is a single canopy block: L4 scatters them proportional to biome
         // density, L3 puts them where L2 and L1 have their trees
         if (scale >= 8) {
@@ -912,8 +916,12 @@ public final class VoxyCoarseSink implements CoarseSink {
         // Subtle grove-scale (~32x32 block) clustering breaks uniform orchard carpets into natural clearings & clumps
         long grove = mix(tcx >> 2, tcz >> 2);
         int groveDelta = (int) (grove & 0x3F) - 34; // [-34 .. +29]
-        int baseChance = cellShift == 4 ? Math.min(230, density + 35) : Math.min(220, density - 15);
-        return (int) (h & 0xFF) < Math.clamp(baseChance + groveDelta, 8, 235);
+        if (cellShift == 4) {
+            // One cell per chunk: density is the trees per chunk, clustering keeps the average
+            int chance = density * 1024 / HorizonStyles.SPARSE_DENSITY;
+            return (int) (h >>> 32 & 0x3FF) < chance + chance * (groveDelta + 2) / 64;
+        }
+        return (int) (h & 0xFF) < Math.clamp(Math.min(220, density - 15) + groveDelta, 8, 235);
     }
 
     /** Full-cell jitter: canopies overlap neighbors seamlessly with zero grid rows */

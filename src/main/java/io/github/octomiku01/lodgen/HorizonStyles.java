@@ -89,6 +89,8 @@ public final class HorizonStyles {
 
     public static final int NO_HIGH_BAND = Integer.MAX_VALUE;
 
+    /** Tree densities below this stand for less than one tree per chunk */
+    public static final int SPARSE_DENSITY = 90;
     /** Average thickness of the surface layer in Minecraft's surface rules */
     private static final int SURFACE_DEPTH = 3;
 
@@ -697,7 +699,7 @@ public final class HorizonStyles {
         static final TreeInfo NONE = new TreeInfo(Blocks.AIR.defaultBlockState(), Blocks.AIR.defaultBlockState(), TREE_NONE, 0, 0);
     }
 
-    private record TreeCandidate(BlockState trunk, BlockState leaves, byte shape, double expectedPerChunk, int height) {
+    private record TreeCandidate(BlockState trunk, BlockState leaves, byte shape, double expectedPerChunk, int height, int radius) {
     }
 
     private static TreeInfo analyzeTrees(Holder<Biome> biome, RegistryOps<JsonElement> jsonOps, RandomSource random) {
@@ -735,16 +737,31 @@ public final class HorizonStyles {
                 .max(Comparator.comparingDouble(c -> c.expectedPerChunk * c.height * (c.shape == TREE_FUNGUS ? 0.65 : 1.0)))
                 .orElse(found.getFirst());
 
-        int density;
-        if (totalCount < 0.03) {
+        if (totalCount < 0.01) {
             return TreeInfo.NONE;
-        } else if (totalCount < 0.5) {
-            density = (int) Math.round(30 + totalCount * 110);
-        } else {
-            double norm = 1.0 - Math.exp(-totalCount * 0.28);
-            density = Math.clamp(Math.round(80 + norm * 165), 40, 245);
         }
+        int density = treeDensity(totalCount, best);
         return new TreeInfo(best.trunk, best.leaves, best.shape, density, Math.clamp(best.height, 3, 24));
+    }
+
+    /**
+     * Density for {@code VoxyCoarseSink.hasTree}: below {@link #SPARSE_DENSITY} it is trees per chunk, above it a chance
+     * per 8x8 cell. In real terrain a tree attempt covers about 8 % of a chunk with leaves, whatever the biome, so wide
+     * crowns need fewer trees.
+     */
+    private static int treeDensity(double attemptsPerChunk, TreeCandidate tree) {
+        int crownArea = switch (tree.shape) {
+            case TREE_FLAT, TREE_BROAD -> 81;
+            case TREE_TALL -> 49;
+            default -> 29;
+        };
+        double trees = attemptsPerChunk * 0.08 * 256 / crownArea;
+        if (tree.shape == TREE_BLOB && tree.radius > 2) {
+            trees *= (2 * tree.radius + 1) / 5.0; // The 8 % are for the usual radius of 2
+        }
+        return trees < 1.0
+                ? Math.clamp(Math.round(trees * SPARSE_DENSITY), 1, SPARSE_DENSITY - 1)
+                : Math.clamp(Math.round(trees * 64 + 17), SPARSE_DENSITY, 245);
     }
 
     private static void collectTrees(
@@ -767,7 +784,8 @@ public final class HorizonStyles {
                 }
                 int baseHeight = tree.trunkPlacer != null ? tree.trunkPlacer.getBaseHeight() : 5;
                 byte shape = classifyFoliage(tree.foliagePlacer, baseHeight);
-                out.add(new TreeCandidate(trunk, leaves, shape, weight, Math.max(1, baseHeight)));
+                int radius = tree.foliagePlacer != null ? tree.foliagePlacer.foliageRadius(random, baseHeight) : 2;
+                out.add(new TreeCandidate(trunk, leaves, shape, weight, Math.max(1, baseHeight), radius));
             }
             return;
         }
@@ -775,7 +793,7 @@ public final class HorizonStyles {
             BlockState stem = fungus.stemState != null ? fungus.stemState : Blocks.AIR.defaultBlockState();
             BlockState hat = fungus.hatState != null ? fungus.hatState : Blocks.AIR.defaultBlockState();
             if (!hat.isAir()) {
-                out.add(new TreeCandidate(stem.isAir() ? hat : stem, hat, TREE_FUNGUS, weight, 6));
+                out.add(new TreeCandidate(stem.isAir() ? hat : stem, hat, TREE_FUNGUS, weight, 6, 2));
             }
             return;
         }
@@ -783,7 +801,7 @@ public final class HorizonStyles {
             BlockState stem = sampleProvider(mushroom.stemProvider(), random);
             BlockState cap = sampleProvider(mushroom.capProvider(), random);
             if (!cap.isAir()) {
-                out.add(new TreeCandidate(stem.isAir() ? cap : stem, cap, TREE_FUNGUS, weight, 5));
+                out.add(new TreeCandidate(stem.isAir() ? cap : stem, cap, TREE_FUNGUS, weight, 5, 2));
             }
             return;
         }
@@ -831,7 +849,7 @@ public final class HorizonStyles {
             BlockState[] found = new BlockState[2];
             scanJsonForTreeBlocks(json, found, 0);
             if (found[0] != null && found[1] != null) {
-                out.add(new TreeCandidate(found[0], found[1], TREE_BLOB, weight, 5));
+                out.add(new TreeCandidate(found[0], found[1], TREE_BLOB, weight, 5, 2));
             }
         } catch (RuntimeException ignored) {
         }
