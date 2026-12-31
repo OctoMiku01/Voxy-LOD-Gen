@@ -35,7 +35,6 @@ import java.util.concurrent.atomic.AtomicLong;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking;
 import net.fabricmc.loader.api.FabricLoader;
 import net.minecraft.ChatFormatting;
-import net.minecraft.commands.Commands;
 import net.minecraft.network.chat.Component;
 import net.minecraft.network.chat.MutableComponent;
 import net.minecraft.resources.Identifier;
@@ -103,7 +102,7 @@ final class LodGenerator {
      * mapRadius, other players perhaps less, see {@link LodConfig#radiusFor}.
      */
     private record Viewer(UUID id, String name, boolean host, ServerLevel level, int chunkX, int chunkZ, float yaw, int viewDistance,
-            @Nullable ServerPlayer player, int focusX, int focusZ, int focusRadius, boolean operator, int radius, int mapRadius) {
+            @Nullable ServerPlayer player, int focusX, int focusZ, int focusRadius, boolean fullReach, int radius, int mapRadius) {
     }
 
     /** @param version see StructureMarkers#tooCommonVersion: when it changes, the player gets them all again */
@@ -564,7 +563,7 @@ final class LodGenerator {
         this.scheduler.start();
         LodGen.LOGGER.info("Generating LODs up to {} chunks away with {} threads ({})", config.radius, config.workerThreads(), config.performance);
         if (config.limitsPlayers()) {
-            LodGen.LOGGER.info("Players without operator rights get LODs up to {} chunks away, the 3D map up to {}", config.radiusFor(false),
+            LodGen.LOGGER.info("Players without full reach (operators, or lodgen.fullreach) get LODs up to {} chunks away, the 3D map up to {}", config.radiusFor(false),
                     config.mapRadiusFor(false));
         }
         // Fast coarse horizon fills the distant terrain immediately (and previews inside radius while real LODs build)
@@ -636,9 +635,9 @@ final class LodGenerator {
             ChunkPos pos = player.chunkPosition();
             // The chunks the game sends this player itself
             int viewDistance = Mth.clamp(player.requestedViewDistance(), 2, this.server.getPlayerList().getViewDistance());
-            boolean operator = host || Commands.LEVEL_GAMEMASTERS.check(player.permissions());
+            boolean fullReach = host || LodPermissions.has(player, LodPermissions.FULL_REACH);
             current.add(new Viewer(player.getUUID(), player.getScoreboardName(), host, (ServerLevel) player.level(), pos.x(), pos.z(), player.getYRot(),
-                    viewDistance, player, 0, 0, 0, operator, this.config.radiusFor(operator), this.config.mapRadiusFor(operator)));
+                    viewDistance, player, 0, 0, 0, fullReach, this.config.radiusFor(fullReach), this.config.mapRadiusFor(fullReach)));
         }
         if (current.isEmpty() && this.benchmark) {
             current.add(new Viewer(NO_PLAYER, "benchmark", false, this.server.overworld(), 0, 0, 0, 0, null, 0, 0, 0, true, this.config.radius,
@@ -683,7 +682,7 @@ final class LodGenerator {
         double scale = Math.min(1.0, viewer.mapRadius / Math.max(1.0, Math.max(Math.abs(dx), Math.abs(dz))));
         return new Viewer(viewer.id, viewer.name, viewer.host, viewer.level, viewer.chunkX, viewer.chunkZ, viewer.yaw, viewer.viewDistance,
                 viewer.player, viewer.chunkX + (int) Math.round(dx * scale), viewer.chunkZ + (int) Math.round(dz * scale), focus.radius,
-                viewer.operator, viewer.radius, viewer.mapRadius);
+                viewer.fullReach, viewer.radius, viewer.mapRadius);
     }
 
     /**
@@ -1033,7 +1032,7 @@ final class LodGenerator {
             text.append(LodChat.newLine()).append(Component.literal(viewer.name).withStyle(ChatFormatting.AQUA))
                     .append(LodChat.label(" in ")).append(LodChat.value(viewer.level.dimension().identifier().toString()));
             if (viewer.radius < this.config.radius || viewer.mapRadius < this.config.mapRadius) {
-                text.append(LodChat.newLine()).append(LodChat.label("  Limited for players without operator rights: "))
+                text.append(LodChat.newLine()).append(LodChat.label("  Limited, without the permission for full reach: "))
                         .append(LodChat.value(viewer.radius)).append(LodChat.label(" chunks"));
                 if (viewer.mapRadius < this.config.mapRadius) {
                     text.append(LodChat.separator()).append(LodChat.label("3D map ")).append(LodChat.value(viewer.mapRadius));
@@ -1100,7 +1099,7 @@ final class LodGenerator {
                 .append(LodChat.label("  " + getting + " of " + players.size() + " get LODs"))
                 .append(LodChat.separator()).append(LodChat.value(String.format(Locale.ROOT, "%.1f", this.rate))).append(LodChat.label(" chunks/s in all"));
         if (this.config.limitsPlayers()) {
-            text.append(LodChat.newLine()).append(LodChat.label("Without operator rights: ")).append(LodChat.value(this.config.radiusFor(false)))
+            text.append(LodChat.newLine()).append(LodChat.label("Without full reach: ")).append(LodChat.value(this.config.radiusFor(false)))
                     .append(LodChat.label(" chunks")).append(LodChat.separator()).append(LodChat.label("3D map "))
                     .append(LodChat.value(this.config.mapRadiusFor(false)));
         }
@@ -1115,7 +1114,7 @@ final class LodGenerator {
                 text.append(LodChat.label("  no LODs (this mod or Voxy missing)"));
                 continue;
             }
-            text.append(Component.literal(viewer.host ? "  host" : viewer.operator ? "  operator" : "").withStyle(ChatFormatting.GOLD));
+            text.append(Component.literal(viewer.host ? "  host" : viewer.fullReach && this.config.limitsPlayers() ? "  full reach" : "").withStyle(ChatFormatting.GOLD));
             text.append(LodChat.label("  " + viewer.level.dimension().identifier().getPath()));
             if (this.pausedPlayers.contains(viewer.id)) {
                 text.append(Component.literal("  paused").withStyle(ChatFormatting.YELLOW));
