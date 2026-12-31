@@ -56,10 +56,10 @@ final class LodConfig {
     boolean farPlayers = true;
     /** How far from the player (in chunks) the 3D map may lead generation to where it looks; 0 turns that off */
     int mapRadius = 1024;
-    /** radius for players without operator rights (permission level 2); the host and operators get radius itself.
+    /** radius for players without {@link LodPermissions#FULL_REACH}; the host and operators get radius itself.
      *  -1: the same for everyone, 0: no real LODs for them (only the horizon, if it is on) */
     int playerRadius = -1;
-    /** mapRadius for players without operator rights; -1: the same for everyone, 0: their 3D map leads nowhere */
+    /** mapRadius for players without {@link LodPermissions#FULL_REACH}; -1: the same for everyone, 0: their 3D map leads nowhere */
     int playerMapRadius = -1;
     /** Per player that gets LODs over the network; about 20 KiB each before the connection compresses them */
     int maxChunksPerSecondPerPlayer = 500;
@@ -111,14 +111,14 @@ final class LodConfig {
         }
     }
 
-    /** The radius a player gets: operators all of it, others at most playerRadius */
-    int radiusFor(boolean operator) {
-        return operator || this.playerRadius < 0 ? this.radius : Math.min(this.playerRadius, this.radius);
+    /** The radius a player gets: with full reach all of it, others at most playerRadius */
+    int radiusFor(boolean fullReach) {
+        return fullReach || this.playerRadius < 0 ? this.radius : Math.min(this.playerRadius, this.radius);
     }
 
-    /** The mapRadius a player gets: operators all of it, others at most playerMapRadius */
-    int mapRadiusFor(boolean operator) {
-        return operator || this.playerMapRadius < 0 ? this.mapRadius : Math.min(this.playerMapRadius, this.mapRadius);
+    /** The mapRadius a player gets: with full reach all of it, others at most playerMapRadius */
+    int mapRadiusFor(boolean fullReach) {
+        return fullReach || this.playerMapRadius < 0 ? this.mapRadius : Math.min(this.playerMapRadius, this.mapRadius);
     }
 
     /** Whether some players get less than others */

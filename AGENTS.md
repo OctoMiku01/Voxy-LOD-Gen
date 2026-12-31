@@ -41,6 +41,7 @@ Eigenständige Fabric-Mod (`lodgen`, MIT-Lizenz, GitHub `OctoMiku01/Voxy-LOD-Gen
 
 ## Wichtige Konventionen & Besonderheiten
 
+- **Rechte:** `LodPermissions` fragt Fabrics `fabric-permission-api-v1` (in der Fabric API von 26.2 und 26.3 enthalten, gleiche Schnittstelle); ohne Antwort einer Rechte-Mod entscheidet OP-Level 2. IDs `lodgen:<name>`, in LuckPerms `lodgen.<name>` (`status.all`, `pause.all`, `performance`, `pregen`, `bench`, `fullreach`). Neue Admin-Befehle immer darüber absichern, nie direkt über `Commands.hasPermission`.
 - **`README copy.md` NIEMALS anfassen oder committen:** Diese Datei ist der handgeschriebene README-Entwurf des Nutzers. Alle Dokumentations-Updates gehören ausschließlich in `README.md`; bei „alle Änderungen committen“ `README copy.md` immer auslassen.
 - **VoxyGen-Lizenz (`iSeeEthan/voxy_worldgen_v2`) strikt beachten:** Proprietäre Lizenz – niemals Code, Dekompilate oder Lösungen daraus übernehmen oder nachbauen; Features ausschließlich eigenständig auf Basis von Vanilla-Code entwickeln.
 - **Server-Thread-Performance:** Keine teuren Snapshots wie `Map.copyOf` auf `Long`-Chunk-Keys im Server-Tick (`Long.hashCode` von `ChunkPos.pack` kollidiert quadratisch). Persistenz (z. B. `StructureMarkers`) immer mit leichtgewichtigem Snapshot und asynchronem Schreiben umsetzen.
