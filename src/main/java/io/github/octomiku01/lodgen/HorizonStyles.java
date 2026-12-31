@@ -4,8 +4,11 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.mojang.serialization.JsonOps;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
+import java.util.IdentityHashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -78,6 +81,8 @@ import net.minecraft.world.level.levelgen.placement.NoiseBasedCountPlacement;
 import net.minecraft.world.level.levelgen.placement.NoiseThresholdCountPlacement;
 import net.minecraft.world.level.levelgen.placement.PlacedFeature;
 import net.minecraft.world.level.levelgen.placement.PlacementModifier;
+import net.minecraft.world.level.levelgen.synth.Noise;
+import net.minecraft.world.level.levelgen.synth.NormalNoise;
 import org.jetbrains.annotations.Nullable;
 
 /**
@@ -107,6 +112,9 @@ public final class HorizonStyles {
     public static final int FLAG_FROZEN_WATER = 4;
 
     public static final int NO_HIGH_BAND = Integer.MAX_VALUE;
+
+    /** Average thickness of the surface layer in Minecraft's surface rules */
+    private static final int SURFACE_DEPTH = 3;
 
     private static final Map<ResourceKey<Level>, DimensionStyles> SERVER_CACHE = new ConcurrentHashMap<>();
     private static final Map<ResourceKey<Level>, DimensionStyles> CLIENT_CACHE = new ConcurrentHashMap<>();
@@ -206,7 +214,7 @@ public final class HorizonStyles {
         int minY = level.getMinY();
         int maxY = level.getMaxY();
         @Nullable MaterialRule materialRule = null;
-        @Nullable WorldGenerationContext worldCtx = null;
+        @Nullable SurfaceContext surface = null;
 
         if (generator instanceof NoiseBasedChunkGenerator noiseGen) {
             NoiseGeneratorSettings settings = noiseGen.generatorSettings().value();
@@ -217,7 +225,7 @@ public final class HorizonStyles {
             minY = ns.minY();
             maxY = ns.minY() + ns.height() - 1;
             materialRule = settings.materialRule().value();
-            worldCtx = new WorldGenerationContext(generator, level);
+            surface = new SurfaceContext(new WorldGenerationContext(generator, level), level.registryAccess().lookupOrThrow(Registries.NOISE));
         }
 
         RegistryAccess registries = level.registryAccess();
@@ -229,7 +237,7 @@ public final class HorizonStyles {
         boolean loggedFailure = false;
         for (Holder.Reference<Biome> holder : biomeRegistry.listElements().toList()) {
             try {
-                BiomeStyle style = analyzeBiome(holder, mode, defaultBlock, seaLevel, minY, maxY, materialRule, worldCtx, jsonOps, random);
+                BiomeStyle style = analyzeBiome(holder, mode, defaultBlock, seaLevel, minY, maxY, materialRule, surface, jsonOps, random);
                 map.put(holder, style);
             } catch (RuntimeException e) {
                 if (!loggedFailure) {
@@ -263,7 +271,7 @@ public final class HorizonStyles {
             int minY,
             int maxY,
             @Nullable MaterialRule rule,
-            @Nullable WorldGenerationContext worldCtx,
+            @Nullable SurfaceContext surface,
             RegistryOps<JsonElement> jsonOps,
             RandomSource random) {
         int normalY = mode == MODE_CEILING ? Math.min(maxY - 8, Math.max(minY + 16, seaLevel + 6))
@@ -271,18 +279,20 @@ public final class HorizonStyles {
                 : Math.min(maxY - 16, Math.max(minY + 16, seaLevel + 8));
         int midHighY = Math.min(maxY - 8, normalY + 44);
         int highY = Math.min(maxY - 8, normalY + 88);
-        int underwaterY = Math.max(minY + 8, seaLevel - 8);
+        // Rules treat the ground just below the water differently from the sea floor
+        boolean ocean = biome.is(BiomeTags.IS_OCEAN) || biome.is(BiomeTags.IS_DEEP_OCEAN);
+        int underwaterY = Math.max(minY + 8, seaLevel - (ocean ? 24 : 8));
 
         boolean snowy = mode == MODE_NORMAL && biome.value().coldEnoughToSnow(new BlockPos(0, Math.max(normalY, seaLevel), 0), seaLevel);
         boolean highSnowy = mode == MODE_NORMAL && biome.value().coldEnoughToSnow(new BlockPos(0, highY, 0), seaLevel);
         boolean frozenWater = mode == MODE_NORMAL && biome.value().coldEnoughToSnow(new BlockPos(0, seaLevel, 0), seaLevel);
 
-        EvalResult topRes = evalRule(rule, biome, normalY, 1, 32, false, snowy, seaLevel, worldCtx, jsonOps);
-        EvalResult fillerRes = evalRule(rule, biome, normalY - 2, 3, 30, false, snowy, seaLevel, worldCtx, jsonOps);
-        EvalResult midHighRes = evalRule(rule, biome, midHighY, 1, 32, false, highSnowy, seaLevel, worldCtx, jsonOps);
-        EvalResult highRes = evalRule(rule, biome, highY, 1, 32, false, highSnowy, seaLevel, worldCtx, jsonOps);
+        EvalResult topRes = evalRule(rule, biome, normalY, 1, 32, false, snowy, seaLevel, surface, jsonOps);
+        EvalResult fillerRes = evalRule(rule, biome, normalY - 2, 3, 30, false, snowy, seaLevel, surface, jsonOps);
+        EvalResult midHighRes = evalRule(rule, biome, midHighY, 1, 32, false, highSnowy, seaLevel, surface, jsonOps);
+        EvalResult highRes = evalRule(rule, biome, highY, 1, 32, false, highSnowy, seaLevel, surface, jsonOps);
         EvalResult waterRes = mode == MODE_NORMAL
-                ? evalRule(rule, biome, underwaterY, 1, 32, true, frozenWater, seaLevel, worldCtx, jsonOps)
+                ? evalRule(rule, biome, underwaterY, 1, 32, true, frozenWater, seaLevel, surface, jsonOps)
                 : EvalResult.NONE;
 
         boolean badlands = topRes.badlands || fillerRes.badlands || highRes.badlands || biome.is(BiomeTags.IS_BADLANDS);
@@ -308,8 +318,8 @@ public final class HorizonStyles {
             highElevationY = highY;
         }
 
-        // Snowy surface override when rule returns grass in cold biomes (vanilla places snow layers during features)
-        if (snowy && top.is(Blocks.GRASS_BLOCK)) {
+        // The rules know nothing about the snow layers that features later put on everything but ice in cold biomes
+        if (snowy && !top.is(BlockTags.ICE)) {
             top = Blocks.SNOW_BLOCK.defaultBlockState();
         }
 
@@ -429,6 +439,38 @@ public final class HorizonStyles {
         static final EvalResult BANDS = new EvalResult(Blocks.TERRACOTTA.defaultBlockState(), true);
     }
 
+    /** What the surface rules need to know about the dimension. Noise uses a fixed seed, so the world seed stays private. */
+    private static final class SurfaceContext {
+        static final int PLACES = 128;
+        final WorldGenerationContext world;
+        final Registry<NormalNoise> noises;
+        final Map<ResourceKey<NormalNoise>, double[]> noiseValues = new HashMap<>();
+        final Map<MaterialRule, Map<String, List<MaterialRule>>> customRules = new IdentityHashMap<>();
+        int place;
+        boolean usedNoise;
+
+        SurfaceContext(WorldGenerationContext world, Registry<NormalNoise> noises) {
+            this.world = world;
+            this.noises = noises;
+        }
+
+        double noise(ResourceKey<NormalNoise> key) {
+            this.usedNoise = true;
+            return this.noiseValues.computeIfAbsent(key, k -> {
+                double[] values = new double[PLACES];
+                NormalNoise parameters = this.noises.getValue(k);
+                if (parameters != null) {
+                    RandomSource random = RandomSource.create(k.identifier().hashCode());
+                    Noise noise = parameters.create(random);
+                    for (int i = 0; i < PLACES; i++) {
+                        values[i] = noise.get(random.nextInt(2_000_000) - 1_000_000, 0.0, random.nextInt(2_000_000) - 1_000_000);
+                    }
+                }
+                return values;
+            })[this.place];
+        }
+    }
+
     private static EvalResult evalRule(
             @Nullable MaterialRule rule,
             Holder<Biome> biome,
@@ -438,12 +480,22 @@ public final class HorizonStyles {
             boolean underwater,
             boolean cold,
             int seaLevel,
-            @Nullable WorldGenerationContext worldCtx,
+            @Nullable SurfaceContext surface,
             RegistryOps<JsonElement> jsonOps) {
-        if (rule == null) {
+        if (rule == null || surface == null) {
             return EvalResult.NONE;
         }
-        return evalRuleDepth(rule, biome, y, stoneDepthAbove, stoneDepthBelow, underwater, cold, seaLevel, worldCtx, jsonOps, 0);
+        // Noise mixes several blocks within a biome: take the one most places get, not the one at noise value 0
+        Map<EvalResult, Integer> votes = new LinkedHashMap<>();
+        for (int place = 0; place < SurfaceContext.PLACES; place++) {
+            surface.place = place;
+            surface.usedNoise = false;
+            votes.merge(evalRuleDepth(rule, biome, y, stoneDepthAbove, stoneDepthBelow, underwater, cold, seaLevel, surface, jsonOps, 0), 1, Integer::sum);
+            if (!surface.usedNoise) {
+                break; // Same result everywhere
+            }
+        }
+        return Collections.max(votes.entrySet(), Map.Entry.comparingByValue()).getKey();
     }
 
     private static EvalResult evalRuleDepth(
@@ -455,11 +507,14 @@ public final class HorizonStyles {
             boolean underwater,
             boolean cold,
             int seaLevel,
-            @Nullable WorldGenerationContext worldCtx,
+            @Nullable SurfaceContext surface,
             RegistryOps<JsonElement> jsonOps,
             int depth) {
         if (depth > 32) {
             return EvalResult.NONE;
+        }
+        if (rule instanceof MaterialRule.HolderHolder ref) {
+            return evalRuleDepth(ref.holder().value(), biome, y, depthAbove, depthBelow, underwater, cold, seaLevel, surface, jsonOps, depth + 1);
         }
         if (rule instanceof BlockRule blockRule) {
             return new EvalResult(blockRule.resultState(), false);
@@ -469,7 +524,7 @@ public final class HorizonStyles {
         }
         if (rule instanceof SequenceRule seq) {
             for (MaterialRule child : seq.sequence()) {
-                EvalResult res = evalRuleDepth(child, biome, y, depthAbove, depthBelow, underwater, cold, seaLevel, worldCtx, jsonOps, depth + 1);
+                EvalResult res = evalRuleDepth(child, biome, y, depthAbove, depthBelow, underwater, cold, seaLevel, surface, jsonOps, depth + 1);
                 if (res.state != null || res.badlands) {
                     return res;
                 }
@@ -477,13 +532,13 @@ public final class HorizonStyles {
             return EvalResult.NONE;
         }
         if (rule instanceof ConditionRule cond) {
-            if (evalCondition(cond.ifTrue(), biome, y, depthAbove, depthBelow, underwater, cold, seaLevel, worldCtx, 0)) {
-                return evalRuleDepth(cond.thenRun(), biome, y, depthAbove, depthBelow, underwater, cold, seaLevel, worldCtx, jsonOps, depth + 1);
+            if (evalCondition(cond.ifTrue(), biome, y, depthAbove, depthBelow, underwater, cold, seaLevel, surface, 0)) {
+                return evalRuleDepth(cond.thenRun(), biome, y, depthAbove, depthBelow, underwater, cold, seaLevel, surface, jsonOps, depth + 1);
             }
             return EvalResult.NONE;
         }
         // Modded composite rules (e.g. TerraBlender merged surface rules): inspect via JSON codec
-        return evalCustomRuleViaJson(rule, biome, y, depthAbove, depthBelow, underwater, cold, seaLevel, worldCtx, jsonOps, depth);
+        return evalCustomRuleViaJson(rule, biome, y, depthAbove, depthBelow, underwater, cold, seaLevel, surface, jsonOps, depth);
     }
 
     private static boolean evalCondition(
@@ -495,16 +550,19 @@ public final class HorizonStyles {
             boolean underwater,
             boolean cold,
             int seaLevel,
-            @Nullable WorldGenerationContext worldCtx,
+            @Nullable SurfaceContext surface,
             int depth) {
         if (depth > 16) {
             return false;
+        }
+        if (condition instanceof MaterialCondition.HolderHolder ref) {
+            return evalCondition(ref.holder().value(), biome, y, depthAbove, depthBelow, underwater, cold, seaLevel, surface, depth + 1);
         }
         if (condition instanceof BiomeCondition bc) {
             return bc.biomes().contains(biome);
         }
         if (condition instanceof NotCondition not) {
-            return !evalCondition(not.target(), biome, y, depthAbove, depthBelow, underwater, cold, seaLevel, worldCtx, depth + 1);
+            return !evalCondition(not.target(), biome, y, depthAbove, depthBelow, underwater, cold, seaLevel, surface, depth + 1);
         }
         if (condition instanceof AbovePreliminarySurfaceCondition) {
             return true;
@@ -517,29 +575,24 @@ public final class HorizonStyles {
         }
         if (condition instanceof StoneDepthCondition sd) {
             int stoneDepth = sd.surfaceType() == CaveSurface.CEILING ? depthBelow : depthAbove;
-            int surfaceDepth = sd.addSurfaceDepth() ? 3 : 0;
+            int surfaceDepth = sd.addSurfaceDepth() ? SURFACE_DEPTH : 0;
             int secondary = sd.secondaryDepthRange() > 0 ? sd.secondaryDepthRange() / 2 : 0;
             return stoneDepth <= 1 + sd.offset() + surfaceDepth + secondary;
         }
         if (condition instanceof WaterCondition wc) {
-            int depthTerm = (wc.addStoneDepth() ? depthAbove : 0) + wc.surfaceDepthMultiplier() * 3;
-            int target = seaLevel + wc.offset();
-            if (!underwater) {
-                return y + depthTerm >= target;
-            }
-            return y + depthTerm >= target && y >= seaLevel + wc.offset();
+            return !underwater
+                    || y + (wc.addStoneDepth() ? depthAbove : 0) >= seaLevel + wc.offset() + wc.surfaceDepthMultiplier() * SURFACE_DEPTH;
         }
         if (condition instanceof YCondition yc) {
-            int anchorY = worldCtx != null ? yc.anchor().resolveY(worldCtx) : 0;
-            int extra = (yc.addStoneDepth() ? depthAbove : 0) + yc.surfaceDepthMultiplier() * 3;
-            return y + extra >= anchorY;
+            int anchorY = surface != null ? yc.anchor().resolveY(surface.world) : 0;
+            return y + (yc.addStoneDepth() ? depthAbove : 0) >= anchorY + yc.surfaceDepthMultiplier() * SURFACE_DEPTH;
         }
         if (condition instanceof VerticalGradientCondition vg) {
-            if (worldCtx == null) {
+            if (surface == null) {
                 return false;
             }
-            int trueY = vg.trueAtAndBelow().resolveY(worldCtx);
-            int falseY = vg.falseAtAndAbove().resolveY(worldCtx);
+            int trueY = vg.trueAtAndBelow().resolveY(surface.world);
+            int falseY = vg.falseAtAndAbove().resolveY(surface.world);
             if (y <= trueY) {
                 return true;
             }
@@ -549,8 +602,8 @@ public final class HorizonStyles {
             return y <= (trueY + falseY) / 2;
         }
         if (condition instanceof NoiseThresholdCondition nt) {
-            // Typical median value of NormalNoise is ~0.0
-            return 0.0 >= nt.minThreshold() && 0.0 <= nt.maxThreshold();
+            double value = surface != null ? surface.noise(nt.noise()) : 0.0;
+            return value >= nt.minThreshold() && value <= nt.maxThreshold();
         }
         return false;
     }
@@ -565,38 +618,40 @@ public final class HorizonStyles {
             boolean underwater,
             boolean cold,
             int seaLevel,
-            @Nullable WorldGenerationContext worldCtx,
+            @Nullable SurfaceContext surface,
             RegistryOps<JsonElement> jsonOps,
             int depth) {
+        String ns = biome.unwrapKey().map(k -> k.identifier().getNamespace()).orElse("minecraft");
+        List<MaterialRule> parts = surface == null
+                ? customRuleParts(rule, ns, jsonOps)
+                : surface.customRules.computeIfAbsent(rule, r -> new HashMap<>()).computeIfAbsent(ns, n -> customRuleParts(rule, n, jsonOps));
+        for (MaterialRule part : parts) {
+            EvalResult res = evalRuleDepth(part, biome, y, depthAbove, depthBelow, underwater, cold, seaLevel, surface, jsonOps, depth + 1);
+            if (res.state != null || res.badlands) {
+                return res;
+            }
+        }
+        return EvalResult.NONE;
+    }
+
+    /** Rules inside a modded composite rule that apply to biomes of the given namespace, in order */
+    private static List<MaterialRule> customRuleParts(MaterialRule rule, String ns, RegistryOps<JsonElement> jsonOps) {
+        List<MaterialRule> parts = new ArrayList<>();
         try {
             JsonElement encoded = MaterialRule.DIRECT_CODEC.encodeStart(jsonOps, rule).result().orElse(null);
-            if (encoded == null || !encoded.isJsonObject()) {
-                return EvalResult.NONE;
-            }
-            JsonObject obj = encoded.getAsJsonObject();
-            String ns = biome.unwrapKey().map(k -> k.identifier().getNamespace()).orElse("minecraft");
-            if (obj.has("sources") && obj.get("sources").isJsonObject()) {
-                JsonObject sources = obj.getAsJsonObject("sources");
-                if (sources.has(ns)) {
-                    MaterialRule modRule = MaterialRule.DIRECT_CODEC.parse(jsonOps, sources.get(ns)).result().orElse(null);
-                    if (modRule != null) {
-                        EvalResult res = evalRuleDepth(modRule, biome, y, depthAbove, depthBelow, underwater, cold, seaLevel, worldCtx, jsonOps, depth + 1);
-                        if (res.state != null || res.badlands) {
-                            return res;
-                        }
-                    }
+            if (encoded != null && encoded.isJsonObject()) {
+                JsonObject obj = encoded.getAsJsonObject();
+                if (obj.has("sources") && obj.get("sources").isJsonObject() && obj.getAsJsonObject("sources").has(ns)) {
+                    MaterialRule.DIRECT_CODEC.parse(jsonOps, obj.getAsJsonObject("sources").get(ns)).result().ifPresent(parts::add);
                 }
-            }
-            if (obj.has("base")) {
-                MaterialRule baseRule = MaterialRule.DIRECT_CODEC.parse(jsonOps, obj.get("base")).result().orElse(null);
-                if (baseRule != null) {
-                    return evalRuleDepth(baseRule, biome, y, depthAbove, depthBelow, underwater, cold, seaLevel, worldCtx, jsonOps, depth + 1);
+                if (obj.has("base")) {
+                    MaterialRule.DIRECT_CODEC.parse(jsonOps, obj.get("base")).result().ifPresent(parts::add);
                 }
             }
         } catch (RuntimeException ignored) {
             // Custom rule couldn't be encoded cleanly: fall back to defaults
         }
-        return EvalResult.NONE;
+        return parts;
     }
 
     // ---- Tree & Fungus analyzer ----
