@@ -111,22 +111,22 @@ public class LodGen implements ModInitializer {
                 Commands.literal("lodgen")
                         .executes(LodGen::status)
                         .then(Commands.literal("status").executes(LodGen::status)
-                                .then(Commands.literal("all").requires(Commands.hasPermission(Commands.LEVEL_GAMEMASTERS)).executes(LodGen::statusAll)))
+                                .then(Commands.literal("all").requires(LodPermissions.require(LodPermissions.STATUS_ALL)).executes(LodGen::statusAll)))
                         .then(Commands.literal("pause").executes(context -> setPaused(context, true))
-                                .then(Commands.literal("all").requires(Commands.hasPermission(Commands.LEVEL_GAMEMASTERS))
+                                .then(Commands.literal("all").requires(LodPermissions.require(LodPermissions.PAUSE_ALL))
                                         .executes(context -> setPausedAll(context, true))))
                         .then(Commands.literal("resume").executes(context -> setPaused(context, false))
-                                .then(Commands.literal("all").requires(Commands.hasPermission(Commands.LEVEL_GAMEMASTERS))
+                                .then(Commands.literal("all").requires(LodPermissions.require(LodPermissions.PAUSE_ALL))
                                         .executes(context -> setPausedAll(context, false))))
                         .then(Commands.literal("reset").executes(LodGen::reset))
                         .then(Commands.literal("compare").executes(LodGen::compare))
                         .then(performanceCommand())
-                        .then(Commands.literal("pregen").requires(Commands.hasPermission(Commands.LEVEL_GAMEMASTERS))
+                        .then(Commands.literal("pregen").requires(LodPermissions.require(LodPermissions.PREGEN))
                                 .executes(context -> pregen(context, LodPregen.defaultRadius(LodConfig.load())))
                                 .then(Commands.literal("stop").executes(context -> reply(context, LodPregen.stop())))
                                 .then(Commands.argument("radius", IntegerArgumentType.integer(1, 8192))
                                         .executes(context -> pregen(context, IntegerArgumentType.getInteger(context, "radius")))))
-                        .then(Commands.literal("bench").requires(Commands.hasPermission(Commands.LEVEL_GAMEMASTERS))
+                        .then(Commands.literal("bench").requires(LodPermissions.require(LodPermissions.BENCH))
                                 .executes(context -> bench(context, BENCH_RADIUS))
                                 .then(Commands.argument("radius", IntegerArgumentType.integer(1, 256))
                                         .executes(context -> bench(context, IntegerArgumentType.getInteger(context, "radius")))))
@@ -170,7 +170,7 @@ public class LodGen implements ModInitializer {
 
     private static LiteralArgumentBuilder<CommandSourceStack> performanceCommand() {
         LiteralArgumentBuilder<CommandSourceStack> command = Commands.literal("performance")
-                .requires(Commands.hasPermission(Commands.LEVEL_GAMEMASTERS))
+                .requires(LodPermissions.require(LodPermissions.PERFORMANCE))
                 .executes(LodGen::showPerformance);
         for (LodPerformance level : LodPerformance.values()) {
             if (level != LodPerformance.CUSTOM) {
@@ -245,7 +245,7 @@ public class LodGen implements ModInitializer {
             return setPausedAll(context, paused);
         }
         if (!paused && generator.isPaused() && !generator.isPaused(player.getUUID())) {
-            if (Commands.LEVEL_GAMEMASTERS.check(player.permissions())) {
+            if (LodPermissions.has(player, LodPermissions.PAUSE_ALL)) {
                 return setPausedAll(context, false);
             }
             return reply(context, LodChat.warning("Paused for everyone by an operator"));

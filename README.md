@@ -95,8 +95,8 @@ created on first start:
 | `sendToPlayers` | true | Send LODs to other players |
 | `mapStructures` | true | Players with the 3D map open get where the structures in the LODs are (villages, temples, strongholds...), shown as markers |
 | `farPlayers` | true | Show other players beyond the view distance on the LODs, with what they ride |
-| `playerRadius` | -1 | `radius` for players without operator rights; the host and operators get all of it. -1: the same for everyone, 0: no real LODs for them (only the horizon, if it is on) |
-| `playerMapRadius` | -1 | `mapRadius` for players without operator rights; -1: the same for everyone, 0: their 3D map leads generation nowhere |
+| `playerRadius` | -1 | `radius` for players without operator rights or the permission `lodgen.fullreach`; the host and operators get all of it. -1: the same for everyone, 0: no real LODs for them (only the horizon, if it is on) |
+| `playerMapRadius` | -1 | `mapRadius` for players without operator rights or the permission `lodgen.fullreach`; -1: the same for everyone, 0: their 3D map leads generation nowhere |
 | `maxChunksPerSecondPerPlayer` | 500 | Network limit per player (about 10 MB/s before the connection compresses it) |
 | `maxHorizonChunksPerSecondPerPlayer` | 500 | Network limit per player for the horizon, a few dozen bytes per chunk |
 | `cacheSize` | 15360 | Dedicated servers only: generated LODs are kept in the world (`lodgen/cache`) up to this many MB for all dimensions together, so a player who comes later to where others were gets them without building them again (the regions used longest ago are deleted first; 0 turns it off). When mods add, remove or renumber blocks or biomes, older LODs in it are translated by name when read; it only starts again when `structures` or `keepUnderground` change |
@@ -104,6 +104,8 @@ created on first start:
 | `updateMessageDelay` | 10 | Seconds after joining a world before the update message shows |
 
 ## Commands
+
+What is marked "operators only" can also be allowed or denied per player or group, see [Permissions](#permissions).
 
 - `/lodgen` (or `/lodgen status`) shows the progress and speed, and roughly how long until terrain and details
   reach the radius (from how long chunks took lately; the 3D map and the horizon are not included)
@@ -133,6 +135,23 @@ The F3 screen shows a line with the speed, threads and performance level of the 
 came from the server. It can be switched off like every entry there (F3 + F6).
 
 Progress is stored per player and dimension in `<world>/lodgen/players/`.
+
+### Permissions
+
+Without a permission mod, operators (permission level 2) may do everything and others only what concerns their own LODs.
+A mod that works with Fabric's permission API, such as LuckPerms, can allow or deny each of these to players and groups;
+where it says nothing, operator rights decide as before. The server console may always do all of it.
+
+| Permission | Allows |
+| --- | --- |
+| `lodgen.status.all` | `/lodgen status all` |
+| `lodgen.pause.all` | `/lodgen pause all` and `/lodgen resume all` |
+| `lodgen.performance` | `/lodgen performance` |
+| `lodgen.pregen` | `/lodgen pregen` |
+| `lodgen.bench` | `/lodgen bench` |
+| `lodgen.fullreach` | all of `radius` and `mapRadius` instead of `playerRadius` and `playerMapRadius` |
+
+For example with LuckPerms: `/lp group vip permission set lodgen.fullreach true`
 
 ## Building
 
