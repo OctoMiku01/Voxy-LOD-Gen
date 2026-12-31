@@ -35,9 +35,16 @@ public class LodGen implements ModInitializer {
     public void onInitialize() {
         UpdateCheck.start();
         PayloadTypeRegistry.clientboundPlay().register(LodChunkPayload.TYPE, LodChunkPayload.CODEC);
-        PayloadTypeRegistry.clientboundPlay().register(LodHorizonPayload.TYPE, LodHorizonPayload.CODEC);
         PayloadTypeRegistry.clientboundPlay().register(LodCoarseHorizonPayload.TYPE, LodCoarseHorizonPayload.CODEC);
         PayloadTypeRegistry.clientboundPlay().register(HorizonStylesPayload.TYPE, HorizonStylesPayload.CODEC);
+        PayloadTypeRegistry.clientboundPlay().register(HorizonReceiptPayload.TYPE, HorizonReceiptPayload.CODEC);
+        PayloadTypeRegistry.serverboundPlay().register(HorizonReceiptPayload.TYPE, HorizonReceiptPayload.CODEC);
+        ServerPlayNetworking.registerGlobalReceiver(HorizonReceiptPayload.TYPE, (payload, context) -> {
+            LodHorizon horizon = generator == null ? null : generator.horizon();
+            if (horizon != null) {
+                horizon.received(context.player().getUUID(), payload);
+            }
+        });
         PayloadTypeRegistry.clientboundPlay().register(FarEntitiesPayload.TYPE, FarEntitiesPayload.CODEC);
         PayloadTypeRegistry.clientboundPlay().register(MapPlayersPayload.TYPE, MapPlayersPayload.CODEC);
         PayloadTypeRegistry.clientboundPlay().register(MapPlayersPayload.TYPE_FACING, MapPlayersPayload.CODEC_FACING);

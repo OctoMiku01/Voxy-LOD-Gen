@@ -1,8 +1,6 @@
 package io.github.octomiku01.lodgen;
 
 import me.cortex.voxy.common.world.service.VoxelIngestService;
-import me.cortex.voxy.commonImpl.VoxyCommon;
-import me.cortex.voxy.commonImpl.VoxyInstance;
 import me.cortex.voxy.commonImpl.WorldIdentifier;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.chunk.LevelChunkSection;
@@ -21,12 +19,6 @@ public final class VoxySink implements LodSink {
         this.world = world;
         this.maxSectionY = level.getMaxSectionY();
         this.emptyAirSection = new LevelChunkSection(level.palettedContainerFactory());
-    }
-
-    /** Sections Voxy was given but has not taken in yet; they wait in memory */
-    public static int backlog() {
-        VoxyInstance instance = VoxyCommon.getInstance();
-        return instance == null ? 0 : instance.getIngestService().getTaskCount();
     }
 
     static @Nullable LodSink create(ServerLevel level) {

@@ -114,10 +114,9 @@ final class LodBench {
     static void runHorizonSelfTest(MinecraftServer server, LodConfig config) {
         ServerLevel level = server.overworld();
         int threads = config.workerThreads();
-        ChunkCache<Integer> cache = new ChunkCache<>(65536);
         LodHorizonSampler.Estimate estimate = new LodHorizonSampler.Estimate();
 
-        LodHorizonSampler probe = new LodHorizonSampler(level, cache, estimate);
+        LodHorizonSampler probe = new LodHorizonSampler(level, estimate);
         long maxErr = 0;
         long sumErr = 0;
         int samples = 64;
@@ -160,7 +159,7 @@ final class LodBench {
                 long chunksPerSec = (1L << (lvl + 1)) * (1L << (lvl + 1));
                 long start = System.nanoTime();
                 List<Future<Integer>> futures = new ArrayList<>(count);
-                ThreadLocal<LodHorizonSampler> tl = ThreadLocal.withInitial(() -> new LodHorizonSampler(level, cache, estimate));
+                ThreadLocal<LodHorizonSampler> tl = ThreadLocal.withInitial(() -> new LodHorizonSampler(level, estimate));
                 int side = (int) Math.sqrt(count);
                 for (int sx = -side / 2; sx < side / 2; sx++) {
                     for (int sz = -side / 2; sz < side / 2; sz++) {
@@ -183,7 +182,7 @@ final class LodBench {
             // Exercise HorizonStyles + Nether & End samplers
             for (ServerLevel dim : server.getAllLevels()) {
                 HorizonStyles.DimensionStyles styles = HorizonStyles.of(dim);
-                LodHorizonSampler dimSampler = new LodHorizonSampler(dim, new ChunkCache<>(4096), new LodHorizonSampler.Estimate());
+                LodHorizonSampler dimSampler = new LodHorizonSampler(dim, new LodHorizonSampler.Estimate());
                 long tDim = System.nanoTime();
                 LodHorizonSampler.Grid grid = dimSampler.sampleGrid(0, 0, 16, 32);
                 double dimMs = (System.nanoTime() - tDim) / 1e6;
