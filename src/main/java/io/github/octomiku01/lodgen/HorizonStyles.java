@@ -309,7 +309,7 @@ public final class HorizonStyles {
         }
 
         // Snowy surface override when rule returns grass in cold biomes (vanilla places snow layers during features)
-        if (snowy && top.is(Blocks.GRASS_BLOCK) && !biome.is(BiomeTags.IS_TAIGA)) {
+        if (snowy && top.is(Blocks.GRASS_BLOCK)) {
             top = Blocks.SNOW_BLOCK.defaultBlockState();
         }
 
