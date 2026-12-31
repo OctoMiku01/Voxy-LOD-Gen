@@ -41,6 +41,7 @@ Eigenständige Fabric-Mod (`lodgen`, MIT-Lizenz, GitHub `OctoMiku01/Voxy-LOD-Gen
 
 ## Wichtige Konventionen & Besonderheiten
 
+- **Horizont-Budget:** Nur das Panorama des Hosts bekommt alle Threads; Netzwerkspieler sind durch `maxHorizonChunksPerSecondPerPlayer` begrenzt und dürfen die echten LODs anderer nie anhalten.
 - **`README copy.md` NIEMALS anfassen oder committen:** Diese Datei ist der handgeschriebene README-Entwurf des Nutzers. Alle Dokumentations-Updates gehören ausschließlich in `README.md`; bei „alle Änderungen committen“ `README copy.md` immer auslassen.
 - **VoxyGen-Lizenz (`iSeeEthan/voxy_worldgen_v2`) strikt beachten:** Proprietäre Lizenz – niemals Code, Dekompilate oder Lösungen daraus übernehmen oder nachbauen; Features ausschließlich eigenständig auf Basis von Vanilla-Code entwickeln.
 - **Server-Thread-Performance:** Keine teuren Snapshots wie `Map.copyOf` auf `Long`-Chunk-Keys im Server-Tick (`Long.hashCode` von `ChunkPos.pack` kollidiert quadratisch). Persistenz (z. B. `StructureMarkers`) immer mit leichtgewichtigem Snapshot und asynchronem Schreiben umsetzen.
