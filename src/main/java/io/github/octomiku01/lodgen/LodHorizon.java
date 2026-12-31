@@ -55,6 +55,8 @@ final class LodHorizon {
     private static final long STATS_INTERVAL_MILLIS = 30_000;
     /** Shared in-memory LRU cache of sampled 32 x 32 coarse grids across all players (~64 MB max) */
     private static final int MAX_CACHED_GRIDS = 8192;
+    /** At 2 KB each, enough for one player's whole L2 radius */
+    private static final int MAX_L2_HEIGHTS = 8192;
     private static final int FORMAT = 2;
     /** Dimensions with a ceiling are built again once: up to 0.5.15 / 0.4.25 there was rock above it */
     private static final int FORMAT_CEILING = 3;
@@ -241,6 +243,14 @@ final class LodHorizon {
                     return this.size() > MAX_CACHED_GRIDS;
                 }
             });
+    /** Heights of L2 sections for L1, which gets there long after {@link #gridCache} dropped them */
+    private final Map<GridKey, short[]> l2Heights = Collections.synchronizedMap(
+            new LinkedHashMap<>(512, 0.75F, true) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<GridKey, short[]> eldest) {
+                    return this.size() > MAX_L2_HEIGHTS;
+                }
+            });
 
     LodHorizon(LodGenerator generator, LodConfig config) {
         this.generator = generator;
@@ -359,6 +369,7 @@ final class LodHorizon {
         }
         this.save();
         this.gridCache.clear();
+        this.l2Heights.clear();
     }
 
     synchronized Status status(Target target) {
@@ -471,9 +482,41 @@ final class LodHorizon {
         }
         int step = 1 << lvl;
         int sectionShift = lvl + 5;
-        LodHorizonSampler.Grid grid = sampler.sampleGrid(sx << sectionShift, sz << sectionShift, step, 32);
+        LodHorizonSampler.Grid grid = sampler.sampleGrid(sx << sectionShift, sz << sectionShift, step, 32,
+                lvl == 1 && sampler.holdsCellCorners(4) ? this.knownFromL2(level, sx, sz) : null);
         this.gridCache.put(key, grid);
+        if (lvl == 2 && sampler.holdsCellCorners(step)) {
+            short[] heights = new short[grid.heights().length];
+            for (int i = 0; i < heights.length; i++) {
+                heights[i] = (short) grid.heights()[i];
+            }
+            this.l2Heights.put(key, heights);
+        }
         return grid;
+    }
+
+    /** An L1 section interpolates between the heights L2 already sampled, its last row and column may be in the next section */
+    private LodHorizonSampler.@Nullable KnownHeights knownFromL2(ServerLevel level, int sx, int sz) {
+        int minX = sx >> 1;
+        int minZ = sz >> 1;
+        short[][] heights = new short[4][];
+        boolean any = false;
+        for (int i = 0; i < 4; i++) {
+            int ox = i & 1;
+            int oz = i >> 1;
+            if (ox > (sx & 1) || oz > (sz & 1)) {
+                continue;
+            }
+            heights[i] = this.l2Heights.get(new GridKey(level.dimension(), 2, minX + ox, minZ + oz));
+            any |= heights[i] != null;
+        }
+        if (!any) {
+            return null;
+        }
+        return (x, z) -> {
+            short[] grid = heights[(x >> 7) - minX + (((z >> 7) - minZ) << 1)];
+            return grid == null ? LodHorizonSampler.KnownHeights.UNKNOWN : grid[(x >> 2 & 31) + ((z >> 2 & 31) << 5)];
+        };
     }
 
     private Result build(Job job, Map<ResourceKey<Level>, LodHorizonSampler> samplers) throws InterruptedException {
