@@ -21,6 +21,11 @@ public interface CoarseSink {
         }
     }
 
+    @SuppressWarnings("unchecked")
+    static Holder<Biome>[] newBiomes(int count) {
+        return new Holder[count];
+    }
+
     /** Whether Voxy currently has a heavy backlog and the caller should pause briefly */
     boolean busy();
 

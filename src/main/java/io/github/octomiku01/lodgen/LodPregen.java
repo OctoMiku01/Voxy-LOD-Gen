@@ -19,7 +19,7 @@ import org.jetbrains.annotations.Nullable;
  * {@code /lodgen pregen [radius]}: prepares what the server keeps for all players around a place (where the command
  * runs, the world spawn from the console), so they see it at once when they come: first the structures for the 3D map,
  * then real LODs into the cache (on a dedicated server, up to the LOD radius: with features up to featureRadius, only
- * terrain beyond), then the horizon's samples.
+ * terrain beyond). The horizon needs no preparing, it comes straight from the world's noise.
  * <p>
  * Runs on half of the generation's threads at the lowest priority and waits while the generation is paused or the
  * server is slow. Both results are kept in the world, so after a restart the same command goes on where it stopped.
@@ -49,7 +49,7 @@ final class LodPregen {
     // The structure phase: regions still to do, nearest first; guarded by this
     private List<Long> regions = List.of();
     private int nextRegion;
-    // The LOD and horizon phases: a walk through square rings around the center; guarded by this
+    // The LOD phase without features: a walk through square rings around the center; guarded by this
     private int ring;
     private int ringIndex;
     // The LOD phase: tiles with features still to do, nearest first; guarded by this
@@ -72,9 +72,9 @@ final class LodPregen {
         this.threads = Math.max(1, config.workerThreads() / 2);
     }
 
-    /** The radius the command uses without one: as far as the horizon reaches, else as far as the LODs */
+    /** The radius the command uses without one: the structures as far as the horizon reaches, else as far as the LODs */
     static int defaultRadius(LodConfig config) {
-        return config.horizonRadius > config.radius ? config.horizonRadius : config.radius;
+        return config.structures && config.mapStructures ? Math.max(config.horizonRadius, config.radius) : config.radius;
     }
 
     static Component start(CommandSourceStack source, @Nullable LodGenerator generator, LodConfig config, int radius) {
@@ -82,8 +82,8 @@ final class LodPregen {
             return LodChat.error("Not running: LOD generation is turned off in the settings");
         }
         boolean structures = config.structures && config.mapStructures;
-        if (!structures && generator.horizon() == null && !generator.caches()) {
-            return LodChat.warning("Nothing to prepare: the horizon and the LOD cache are off, and so are structures on the 3D map");
+        if (!structures && !generator.caches()) {
+            return LodChat.warning("Nothing to prepare: the LOD cache is off (it needs a dedicated server), and so are structures on the 3D map");
         }
         synchronized (LodPregen.class) {
             if (current != null) {
@@ -98,9 +98,6 @@ final class LodPregen {
             }
             if (generator.caches()) {
                 parts.add("LODs up to " + Math.min(radius, config.radius) + " chunks");
-            }
-            if (generator.horizon() != null) {
-                parts.add("the horizon");
             }
             String what = String.join(", then ", parts);
             if (!generator.caches()) {
@@ -175,15 +172,6 @@ final class LodPregen {
                             + "deleted again. Raise cacheSize or use a smaller radius", needed / (1024 * 1024), this.generator.cacheMaxBytes() / (1024 * 1024))));
                 }
                 this.work(() -> this.lodWorker(lodRadius, featureRadius, size));
-            }
-            LodHorizon horizon = this.generator.horizon();
-            if (horizon != null && this.running) {
-                this.startPhase("horizon", this.countChunks(this.radius));
-                synchronized (this) {
-                    this.ring = 0;
-                    this.ringIndex = 0;
-                }
-                this.work(() -> this.horizonWorker(horizon));
             }
             long seconds = (System.currentTimeMillis() - this.startedAt) / 1000;
             this.report(this.running ? LodChat.success(String.format("Prepared up to %d chunks around %d, %d in %d s", this.radius,
@@ -343,22 +331,6 @@ final class LodPregen {
             }
         } catch (InterruptedException e) {
             // Stopped
-        }
-    }
-
-    private void horizonWorker(LodHorizon horizon) {
-        LodHorizonSampler sampler = horizon.newSampler(this.level);
-        while (this.mayGo()) {
-            long chunk = this.nextChunk(this.radius, -1);
-            if (chunk == Long.MIN_VALUE) {
-                return;
-            }
-            int x = ChunkPos.getX(chunk);
-            int z = ChunkPos.getZ(chunk);
-            long dx = x - this.centerX;
-            long dz = z - this.centerZ;
-            horizon.pregenerate(this.level, sampler, x, z, LodHorizon.stepFor(dx * dx + dz * dz));
-            this.done.incrementAndGet();
         }
     }
 

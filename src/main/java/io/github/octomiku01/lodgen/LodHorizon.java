@@ -16,8 +16,10 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Queue;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.zip.GZIPInputStream;
@@ -51,14 +53,14 @@ import org.jetbrains.annotations.Nullable;
 final class LodHorizon {
     private static final int RECENTER_DISTANCE = 32;
     private static final long STATS_INTERVAL_MILLIS = 30_000;
-    private static final int HEIGHT_CACHE = 200_000;
     /** Shared in-memory LRU cache of sampled 32 x 32 coarse grids across all players (~64 MB max) */
     private static final int MAX_CACHED_GRIDS = 8192;
-    private static final int FINE_DISTANCE = 64;
-    private static final int MEDIUM_DISTANCE = 128;
     private static final int FORMAT = 2;
     private static final long SAVE_INTERVAL_MILLIS = 60_000;
     private static final int MAX_LOGGED_ERRORS = 10;
+    private static final int MAX_RECEIPTS = 4096;
+    /** How often a finished walk starts over for sections that failed, until the player moves on or comes back */
+    private static final int MAX_RETRIES = 2;
     private static final double TOKENS_PER_COLUMN = 8.0;
     /** The most one job costs: the 2 x 2 columns of L3 to L1 */
     private static final double TOKENS_PER_GROUP = 4 * TOKENS_PER_COLUMN;
@@ -105,6 +107,13 @@ final class LodHorizon {
         final Path file;
         /** Completed parent/section keys per level (indices 1..4); guarded by LodHorizon */
         final LongOpenHashSet[] done = new LongOpenHashSet[5];
+        /** Failed in this walk; the next walk tries them again */
+        final LongOpenHashSet[] failed = new LongOpenHashSet[5];
+        /** Sent to {@link #receiver}, whose client has not confirmed yet that Voxy took them; not saved */
+        final LongOpenHashSet[] sent = new LongOpenHashSet[5];
+        /** The player instance the sections in {@link #sent} went to; only for players over the network */
+        @Nullable ServerPlayer receiver;
+        int retries;
         boolean unsaved;
         boolean started;
         int centerChunkX;
@@ -134,6 +143,8 @@ final class LodHorizon {
             this.file = file;
             for (int lvl = 1; lvl <= 4; lvl++) {
                 this.done[lvl] = new LongOpenHashSet();
+                this.failed[lvl] = new LongOpenHashSet();
+                this.sent[lvl] = new LongOpenHashSet();
             }
             load(file, this.done);
         }
@@ -145,6 +156,31 @@ final class LodHorizon {
             this.passStage = 0;
             this.passRing = 0;
             this.passIndex = 0;
+            for (int lvl = 1; lvl <= 4; lvl++) {
+                this.failed[lvl].clear();
+            }
+        }
+
+        /** What was sent before but never confirmed is lost (the player left, or changed the dimension): it is sent again */
+        void startReceiving(ServerPlayer player) {
+            this.receiver = player;
+            for (int lvl = 1; lvl <= 4; lvl++) {
+                this.sent[lvl].clear();
+            }
+            this.started = false;
+        }
+
+        boolean skips(int lvl, long key) {
+            return this.done[lvl].contains(key) || this.sent[lvl].contains(key) || this.failed[lvl].contains(key);
+        }
+
+        boolean hasFailed() {
+            for (int lvl = 1; lvl <= 4; lvl++) {
+                if (!this.failed[lvl].isEmpty()) {
+                    return true;
+                }
+            }
+            return false;
         }
 
         boolean needsRecenter(Target target, BorderBounds currentBorder) {
@@ -152,6 +188,12 @@ final class LodHorizon {
                     || !this.border.covers(currentBorder)
                     || Math.max(Math.abs(target.chunkX() - this.centerChunkX), Math.abs(target.chunkZ() - this.centerChunkZ)) >= RECENTER_DISTANCE;
         }
+    }
+
+    /** What came of a job: only {@code DONE} is remembered for good */
+    private enum Result { DONE, SENT, FAILED, NOT_NOW }
+
+    private record Receipt(UUID player, HorizonReceiptPayload payload) {
     }
 
     private record Job(Watcher watcher, Target target, int lvl, int px, int pz, long key) {
@@ -168,9 +210,15 @@ final class LodHorizon {
     private final AtomicLong builtSections = new AtomicLong();
     private final AtomicLong cacheHits = new AtomicLong();
     private final AtomicInteger errors = new AtomicInteger();
+    /** Errors in a row while choosing the next section, which would keep the panorama from ever finishing */
+    private final AtomicInteger schedulingErrors = new AtomicInteger();
+    /** What clients confirmed, not taken in yet */
+    private final Queue<Receipt> receipts = new LinkedBlockingQueue<>(MAX_RECEIPTS);
 
     // Guarded by this
     private final Map<UUID, Map<ResourceKey<Level>, Watcher>> watchers = new HashMap<>();
+    /** Where each player over the network got sections last, to notice that they changed the dimension */
+    private final Map<UUID, Watcher> receiving = new HashMap<>();
     private int turn;
     private @Nullable String lastWaiting;
     private long lastStats = System.currentTimeMillis();
@@ -180,9 +228,7 @@ final class LodHorizon {
     private long rateTime = System.currentTimeMillis();
     private long rateChunks;
 
-    private final Map<ResourceKey<Level>, ChunkCache<Integer>> heights = new HashMap<>();
     private final Map<ResourceKey<Level>, LodHorizonSampler.Estimate> estimates = new ConcurrentHashMap<>();
-    private final Map<ResourceKey<Level>, HorizonStore> stores = new ConcurrentHashMap<>();
     /** Shared server-side LRU cache of sampled coarse grids, reused across all players & reconnects */
     private final Map<GridKey, LodHorizonSampler.Grid> gridCache = Collections.synchronizedMap(
             new LinkedHashMap<>(512, 0.75F, true) {
@@ -239,7 +285,7 @@ final class LodHorizon {
 
     // Guarded by this
     private boolean needsPanorama(boolean host, double tokens) {
-        if (this.errors.get() >= MAX_LOGGED_ERRORS) {
+        if (this.schedulingErrors.get() >= MAX_LOGGED_ERRORS) {
             return false;
         }
         List<Target> targets = this.generator.horizonTargets();
@@ -345,6 +391,7 @@ final class LodHorizon {
             if (watcher != null) {
                 for (int lvl = 1; lvl <= 4; lvl++) {
                     watcher.done[lvl].clear();
+                    watcher.sent[lvl].clear();
                 }
                 watcher.unsaved = true;
                 watcher.started = false;
@@ -363,6 +410,7 @@ final class LodHorizon {
         Watcher watcher = this.watcherOf(target);
         for (int lvl = 1; lvl <= 4; lvl++) {
             watcher.done[lvl].clear();
+            watcher.sent[lvl].clear();
         }
         watcher.unsaved = true;
         watcher.started = false;
@@ -375,8 +423,9 @@ final class LodHorizon {
                 @Nullable Job job;
                 try {
                     job = this.next();
+                    this.schedulingErrors.set(0);
                 } catch (RuntimeException e) {
-                    if (this.errors.incrementAndGet() <= MAX_LOGGED_ERRORS) {
+                    if (this.schedulingErrors.incrementAndGet() <= MAX_LOGGED_ERRORS) {
                         LodGen.LOGGER.error("Could not schedule next horizon section", e);
                     }
                     Thread.sleep(500);
@@ -386,16 +435,16 @@ final class LodHorizon {
                     Thread.sleep(100);
                     continue;
                 }
-                boolean finished = false;
+                Result result = Result.NOT_NOW;
                 try {
-                    finished = this.build(job, samplers);
+                    result = this.build(job, samplers);
                 } catch (RuntimeException e) {
                     if (this.errors.incrementAndGet() <= MAX_LOGGED_ERRORS) {
                         LodGen.LOGGER.error("Could not build coarse horizon L{} at {}, {}", job.lvl, job.px, job.pz, e);
                     }
-                    finished = true;
+                    result = Result.FAILED;
                 } finally {
-                    this.completeJob(job, finished);
+                    this.completeJob(job, result);
                 }
             }
         } catch (InterruptedException e) {
@@ -423,11 +472,11 @@ final class LodHorizon {
         return grid;
     }
 
-    private boolean build(Job job, Map<ResourceKey<Level>, LodHorizonSampler> samplers) throws InterruptedException {
+    private Result build(Job job, Map<ResourceKey<Level>, LodHorizonSampler> samplers) throws InterruptedException {
         ServerLevel level = job.target.level();
         ResourceKey<Level> dim = level.dimension();
         LodHorizonSampler sampler = samplers.computeIfAbsent(dim,
-                k -> new LodHorizonSampler(level, this.heightsOf(k), this.estimateOf(k)));
+                k -> new LodHorizonSampler(level, this.estimateOf(k)));
 
         int lvl = job.lvl;
         List<CoarseSink.Column> columns;
@@ -449,55 +498,100 @@ final class LodHorizon {
         if (job.target.host()) {
             CoarseSink sink = job.watcher.sink;
             if (sink == null) {
-                return false;
+                return Result.NOT_NOW;
             }
             while (this.running) {
                 if (sink.writeGroup(lvl, columns)) {
                     this.builtSections.addAndGet(columns.size());
                     this.coveredChunks.addAndGet(chunksPerJob(lvl));
-                    return true;
+                    return Result.DONE;
                 }
                 Thread.sleep(250);
             }
-            return false;
+            return Result.NOT_NOW;
         }
 
         ServerPlayer player = job.target.player();
         if (player == null || player.hasDisconnected() || player.level().dimension() != job.watcher.dimension) {
-            return false;
+            return Result.NOT_NOW;
         }
         this.ensureStylesSent(job.watcher, player, level);
+        // Older clients do not confirm: for them, sent has to be enough
+        boolean confirms = ServerPlayNetworking.canSend(player, HorizonReceiptPayload.TYPE);
+        synchronized (this) {
+            if (job.watcher.receiver != player) {
+                return Result.NOT_NOW;
+            }
+            if (confirms) {
+                // Before sending, as the confirmation may be faster than this thread
+                job.watcher.sent[lvl].add(job.key);
+            }
+        }
         ServerPlayNetworking.send(player, new LodCoarseHorizonPayload(job.watcher.dimension, lvl, sampler.mode(), columns));
         this.builtSections.addAndGet(columns.size());
         this.coveredChunks.addAndGet(chunksPerJob(lvl));
-        return true;
+        return confirms ? Result.SENT : Result.DONE;
     }
 
+    /** Another thread may send its first section only after the styles: the client builds sections with what it has */
     private void ensureStylesSent(Watcher watcher, ServerPlayer player, ServerLevel level) {
-        boolean send;
+        // Takes up to a second the first time, so not while holding the lock
+        HorizonStyles.DimensionStyles styles = HorizonStyles.of(level);
         synchronized (this) {
-            send = watcher.styledPlayer != player;
-            if (send) {
+            if (watcher.styledPlayer != player) {
+                if (ServerPlayNetworking.canSend(player, HorizonStylesPayload.TYPE)) {
+                    ServerPlayNetworking.send(player, new HorizonStylesPayload(styles));
+                }
                 watcher.styledPlayer = player;
             }
         }
-        if (send && ServerPlayNetworking.canSend(player, HorizonStylesPayload.TYPE)) {
-            ServerPlayNetworking.send(player, new HorizonStylesPayload(HorizonStyles.of(level)));
+    }
+
+    /** Any thread: a player's client confirms sections it wrote to Voxy; what does not fit is just sent again next time */
+    void received(UUID player, HorizonReceiptPayload payload) {
+        this.receipts.offer(new Receipt(player, payload));
+    }
+
+    // Guarded by this
+    private void takeReceipts() {
+        for (Receipt receipt = this.receipts.poll(); receipt != null; receipt = this.receipts.poll()) {
+            Map<ResourceKey<Level>, Watcher> byDimension = this.watchers.get(receipt.player());
+            Watcher watcher = byDimension == null ? null : byDimension.get(receipt.payload().dimension());
+            if (watcher == null) {
+                continue;
+            }
+            for (HorizonReceiptPayload.Entry entry : receipt.payload().entries()) {
+                // Only what was sent counts, whatever a client claims
+                if (watcher.sent[entry.level()].remove(entry.key())) {
+                    watcher.done[entry.level()].add(entry.key());
+                    watcher.unsaved = true;
+                }
+            }
         }
     }
 
-    private synchronized void completeJob(Job job, boolean finished) {
-        job.watcher.passInFlight = Math.max(0, job.watcher.passInFlight - 1);
-        if (finished) {
-            job.watcher.done[job.lvl].add(job.key);
-            job.watcher.unsaved = true;
-        } else {
-            job.watcher.started = false;
+    private synchronized void completeJob(Job job, Result result) {
+        Watcher watcher = job.watcher;
+        watcher.passInFlight = Math.max(0, watcher.passInFlight - 1);
+        switch (result) {
+            case DONE -> {
+                watcher.done[job.lvl].add(job.key);
+                watcher.unsaved = true;
+            }
+            case SENT -> {
+                // Done once the client confirms it
+            }
+            case FAILED -> {
+                watcher.sent[job.lvl].remove(job.key);
+                watcher.failed[job.lvl].add(job.key);
+            }
+            case NOT_NOW -> watcher.started = false;
         }
     }
 
     private synchronized @Nullable Job next() {
         List<Target> targets = this.generator.horizonTargets();
+        this.takeReceipts();
         this.logStats();
         this.updateRate();
         if (System.currentTimeMillis() - this.lastSave >= SAVE_INTERVAL_MILLIS) {
@@ -540,6 +634,9 @@ final class LodHorizon {
                 return null;
             }
         } else {
+            if (target.player() != null && (this.receiving.put(target.id(), watcher) != watcher || watcher.receiver != target.player())) {
+                watcher.startReceiving(target.player());
+            }
             watcher.tokens = watcher.tokensAt(now, this.config.maxHorizonChunksPerSecondPerPlayer);
             watcher.lastRefill = now;
             if (watcher.tokens < TOKENS_PER_COLUMN) {
@@ -555,6 +652,7 @@ final class LodHorizon {
                 return null;
             }
             watcher.resetWalk(target.chunkX(), target.chunkZ());
+            watcher.retries = 0;
         }
 
         while (watcher.passStage < PASSES.length) {
@@ -575,6 +673,10 @@ final class LodHorizon {
                 watcher.passStage++;
                 watcher.passRing = 0;
                 watcher.passIndex = 0;
+                if (watcher.passStage == PASSES.length && watcher.hasFailed() && watcher.retries < MAX_RETRIES) {
+                    watcher.retries++;
+                    watcher.resetWalk(watcher.centerChunkX, watcher.centerChunkZ);
+                }
                 continue;
             }
 
@@ -609,7 +711,7 @@ final class LodHorizon {
             }
 
             long key = LodGenerator.pack(px, pz);
-            if (watcher.done[lvl].contains(key)) {
+            if (watcher.skips(lvl, key)) {
                 continue;
             }
             int midChunkX = (px << cellShift) + (cellChunks >> 1);
@@ -678,24 +780,6 @@ final class LodHorizon {
         int cx = (int) chunk;
         int cz = (int) (chunk >>> 32);
         return watcher.done[4].contains(LodGenerator.pack(cx >> 5, cz >> 5));
-    }
-
-    static int stepFor(long distanceSquared) {
-        return distanceSquared <= (long) FINE_DISTANCE * FINE_DISTANCE ? 4
-                : distanceSquared <= (long) MEDIUM_DISTANCE * MEDIUM_DISTANCE ? 8 : 16;
-    }
-
-    LodHorizonSampler newSampler(ServerLevel level) {
-        return new LodHorizonSampler(level, this.heightsOf(level.dimension()), this.estimateOf(level.dimension()));
-    }
-
-    boolean pregenerate(ServerLevel level, LodHorizonSampler sampler, int chunkX, int chunkZ, int step) {
-        HorizonStore store = this.storeOf(level);
-        if (store.get(chunkX, chunkZ, step) != null) {
-            return false;
-        }
-        store.put(chunkX, chunkZ, sampler.sample(chunkX, chunkZ, step));
-        return true;
     }
 
     private void updateRate() {
@@ -772,6 +856,7 @@ final class LodHorizon {
 
     private synchronized void save() {
         this.lastSave = System.currentTimeMillis();
+        this.takeReceipts();
         for (Map<ResourceKey<Level>, Watcher> byDimension : this.watchers.values()) {
             for (Watcher watcher : byDimension.values()) {
                 if (watcher.unsaved) {
@@ -779,9 +864,6 @@ final class LodHorizon {
                     watcher.unsaved = false;
                 }
             }
-        }
-        for (HorizonStore store : this.stores.values()) {
-            store.save();
         }
     }
 
@@ -804,22 +886,7 @@ final class LodHorizon {
         }
     }
 
-    private ChunkCache<Integer> heightsOf(ResourceKey<Level> dimension) {
-        synchronized (this.heights) {
-            return this.heights.computeIfAbsent(dimension, k -> new ChunkCache<>(HEIGHT_CACHE));
-        }
-    }
-
     private LodHorizonSampler.Estimate estimateOf(ResourceKey<Level> dimension) {
         return this.estimates.computeIfAbsent(dimension, k -> new LodHorizonSampler.Estimate());
-    }
-
-    private HorizonStore storeOf(ServerLevel level) {
-        return this.stores.computeIfAbsent(level.dimension(), key -> {
-            Identifier id = key.identifier();
-            Path folder = level.getServer().getWorldPath(LevelResource.ROOT).resolve("lodgen").resolve("samples")
-                    .resolve(id.getNamespace()).resolve(id.getPath());
-            return new HorizonStore(level, folder, Math.max(64, this.toRing / 2));
-        });
     }
 }

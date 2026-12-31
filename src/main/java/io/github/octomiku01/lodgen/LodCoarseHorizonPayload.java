@@ -114,7 +114,7 @@ public record LodCoarseHorizonPayload(ResourceKey<Level> dimension, int level, b
         if (paletteSize < 1 || paletteSize > GRID_SIZE * MAX_COLUMNS) {
             throw new IllegalArgumentException("Invalid biome palette size: " + paletteSize);
         }
-        Holder<Biome>[] palette = HorizonSamples.newBiomes(paletteSize);
+        Holder<Biome>[] palette = CoarseSink.newBiomes(paletteSize);
         for (int i = 0; i < paletteSize; i++) {
             palette[i] = biomeIds.byIdOrThrow(buf.readVarInt());
         }
@@ -125,7 +125,7 @@ public record LodCoarseHorizonPayload(ResourceKey<Level> dimension, int level, b
             int sz = buf.readVarInt();
             int[] heights = readHeights(buf);
             @Nullable int[] secondary = buf.readBoolean() ? readHeights(buf) : null;
-            Holder<Biome>[] biomes = HorizonSamples.newBiomes(GRID_SIZE);
+            Holder<Biome>[] biomes = CoarseSink.newBiomes(GRID_SIZE);
             for (int i = 0; i < GRID_SIZE; i++) {
                 int idx = byteSized ? (buf.readByte() & 0xFF) : buf.readVarInt();
                 biomes[i] = palette[idx];
