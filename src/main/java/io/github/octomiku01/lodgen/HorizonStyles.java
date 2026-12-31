@@ -287,7 +287,7 @@ public final class HorizonStyles {
             highElevationY = highY;
         }
 
-        if (snowy && top.is(Blocks.GRASS_BLOCK) && !biome.is(BiomeTags.IS_TAIGA)) {
+        if (snowy && top.is(Blocks.GRASS_BLOCK)) {
             top = Blocks.SNOW_BLOCK.defaultBlockState();
         }
 
