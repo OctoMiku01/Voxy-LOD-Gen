@@ -14,6 +14,10 @@ final class LodConfig {
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
     private static final Path FILE = FabricLoader.getInstance().getConfigDir().resolve("lodgen.json");
 
+    private static final int VERSION = 1;
+
+    /** Which settings the file was written with, not for changing; files from before this was added have none, see {@link #load} */
+    int version = VERSION;
     boolean enabled = true;
     /** How far from the player LODs are generated, in chunks */
     int radius = 256;
@@ -86,6 +90,14 @@ final class LodConfig {
                             && (read.threads != LodPerformance.BALANCED.threads() || read.threadsWhilePaused != LodPerformance.BALANCED.threadsWhilePaused())) {
                         config.performance = LodPerformance.CUSTOM;
                     }
+                    // The horizon used to be off by default, and every file has all settings in it: turn it on once.
+                    // Whoever turns it off after that has the version in the file, and it stays off
+                    if (json.isJsonObject() && !json.getAsJsonObject().has("version") && read.horizonRadius <= 0) {
+                        config.horizonRadius = new LodConfig().horizonRadius;
+                        LodGen.LOGGER.info("The horizon is on by default now and was turned on in {} ({} chunks); horizonRadius 0 turns it off for good",
+                                FILE.getFileName(), config.horizonRadius);
+                    }
+                    config.version = VERSION;
                 }
             }
         } catch (IOException | RuntimeException e) {
