@@ -33,8 +33,8 @@ Eigenständige Fabric-Mod (`lodgen`, MIT-Lizenz, GitHub `OctoMiku01/Voxy-LOD-Gen
 
 ## Branches, Versionierung & Release
 
-- **`main`**: Minecraft 26.3 (`0.5.x`, aktuell `0.5.15`), `Latest`-Release auf GitHub.
-- **`mc/26.2`**: Minecraft 26.2 (`0.4.x`, aktuell `0.4.25`), aktive Spielversion des Nutzers – wird parallel gepflegt, kein Stonecutter.
+- **`main`**: Minecraft 26.3 (`0.5.x`, aktuell `0.5.16`), `Latest`-Release auf GitHub.
+- **`mc/26.2`**: Minecraft 26.2 (`0.4.x`, aktuell `0.4.26`), aktive Spielversion des Nutzers – wird parallel gepflegt, kein Stonecutter.
 - **Versionsschema:** Strikt getrennt halten (`0.5.x` = 26.3, `0.4.x` = 26.2; nie `0.5.x` für 26.2 verwenden). Feature-Branches: `features/<name>` und `features/<name>-26.2`.
 - **Veröffentlichung:** GitHub Releases und CurseForge – **kein Modrinth**. Tags `v<mod>-<mc>`, Assets `voxy-lodgen-<mod>+<mc>.jar` + `-sources.jar` (beim GitHub-API-Upload `+` als `%2B` URL-kodieren; 26.2-Releases nicht als `Latest` markieren).
 - **Re-Release statt Versions-Bump:** Für Nachträge zur aktuellen Version werden neue Commits auf `main`/`mc/26.2` gepusht, die bestehenden Tags `v<mod>-<mc>` verschoben (Force-Push) und die Jar-Assets im Release ersetzt (kein neuer `Version x.y.z`-Commit). Nutzer darauf hinweisen, dass Spieler mit bereits geladener Jar dann keine Update-Meldung erhalten.
