@@ -164,16 +164,32 @@ final class LodHorizonSampler {
      * Index is {@code vx + vz * size}.
      */
     Grid sampleGrid(int originX, int originZ, int step, int size) {
+        return this.sampleGrid(originX, originZ, step, size, null);
+    }
+
+    /** Heights at the corners of noise cells that are known already */
+    interface KnownHeights {
+        int UNKNOWN = Integer.MIN_VALUE;
+
+        int at(int blockX, int blockZ);
+    }
+
+    /** Whether a grid with this step holds the height at the noise cell corner each of its columns starts at */
+    boolean holdsCellCorners(int step) {
+        return this.mode == HorizonStyles.MODE_NORMAL && this.terrainDensity != null && step == this.cellXz;
+    }
+
+    Grid sampleGrid(int originX, int originZ, int step, int size, @Nullable KnownHeights known) {
         if (this.mode == HorizonStyles.MODE_FLOATING) {
             return this.sampleFloatingGrid(originX, originZ, step, size);
         }
         if (this.mode == HorizonStyles.MODE_CEILING) {
             return this.sampleCeilingGrid(originX, originZ, step, size);
         }
-        return this.sampleNormalGrid(originX, originZ, step, size);
+        return this.sampleNormalGrid(originX, originZ, step, size, known);
     }
 
-    private Grid sampleNormalGrid(int originX, int originZ, int step, int size) {
+    private Grid sampleNormalGrid(int originX, int originZ, int step, int size, @Nullable KnownHeights known) {
         int count = size * size;
         int[] gridHeights = new int[count];
         Holder<Biome>[] gridBiomes = CoarseSink.newBiomes(count);
@@ -186,7 +202,9 @@ final class LodHorizonSampler {
                 int z = originZ + cz * this.cellXz;
                 int row = cz * corners;
                 for (int cx = 0; cx < corners; cx++) {
-                    cornerH[row + cx] = this.normalHeight(originX + cx * this.cellXz, z, step);
+                    int x = originX + cx * this.cellXz;
+                    int height = known == null ? KnownHeights.UNKNOWN : known.at(x, z);
+                    cornerH[row + cx] = height != KnownHeights.UNKNOWN ? height : this.normalHeight(x, z, step);
                 }
             }
             int half = step >> 1;
@@ -288,6 +306,11 @@ final class LodHorizonSampler {
     private int normalHeight(int x, int z, int step) {
         if (this.terrainDensity == null) {
             return this.generator.getBaseHeight(x, z, Heightmap.Types.OCEAN_FLOOR_WG, this.level, this.randomState);
+        }
+        if (step == this.cellXz) {
+            // The exact height is taken at the corner of the cell, so the hint has to be from there as well
+            x = Math.floorDiv(x, this.cellXz) * this.cellXz;
+            z = Math.floorDiv(z, this.cellXz) * this.cellXz;
         }
         if (this.quickSurface != null) {
             int quick = Math.round(this.quickSurface.sampleValue(x, 0, z));
