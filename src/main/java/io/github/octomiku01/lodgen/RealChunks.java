@@ -24,6 +24,7 @@ import org.jetbrains.annotations.Nullable;
  */
 public final class RealChunks {
     private static final int LOCKS = 64;
+    private static final int SECTION_LOCKS = 256;
     private static final Map<WorldEngine, RealChunks> BY_ENGINE = new WeakHashMap<>();
 
     /** One area is what a single L4 section covers */
@@ -48,10 +49,14 @@ public final class RealChunks {
     private final Map<Long, Area> areas = new ConcurrentHashMap<>();
     private final Map<Long, Clearing> clearings = new ConcurrentHashMap<>();
     private final ReentrantReadWriteLock[] locks = new ReentrantReadWriteLock[LOCKS];
+    private final Object[] sectionLocks = new Object[SECTION_LOCKS];
 
     private RealChunks() {
         for (int i = 0; i < LOCKS; i++) {
             this.locks[i] = new ReentrantReadWriteLock();
+        }
+        for (int i = 0; i < SECTION_LOCKS; i++) {
+            this.sectionLocks[i] = new Object();
         }
     }
 
@@ -68,6 +73,20 @@ public final class RealChunks {
     /** Held while real blocks are written: many chunks at once, but never together with the horizon */
     public Lock insertLock(int cx, int cz) {
         return this.lockOf(cx >> 5, cz >> 5).readLock();
+    }
+
+    /**
+     * Held while the first chunk of an L0 section is written, which copies the horizon from the coarse levels down to
+     * the finer ones. Another chunk clearing what the horizon guessed above it goes the other way: at the same time,
+     * the copy would bring back what was just cleared, and it stays in the air for good.
+     */
+    public Lock seedLock(int cx, int cz) {
+        return this.horizonLock(cx >> 5, cz >> 5);
+    }
+
+    /** Held while one chunk section is written to all levels; never more than one of these at once */
+    public Object sectionLock(int cx, int cy, int cz) {
+        return this.sectionLocks[(cx * 31 + cz) * 31 + cy & (SECTION_LOCKS - 1)];
     }
 
     /** Held while the horizon writes into this area */
