@@ -78,10 +78,10 @@ created on first start:
 | Option | Default | |
 |---|---|---|
 | `radius` | 256 | How far LODs reach, in chunks |
-| `featureRadius` | 256 | Up to here LODs get features and structures, further away only terrain |
+| `featureRadius` | 256 | Up to here LODs get features and structures; further away there is the horizon, or only terrain without it |
 | `horizonRadius` | 512 | Up to here (in chunks), fast coarse LODs (Voxy levels L4 down to L1) fill the world straight from world noise, starting with a crisp L1 area around you (64 chunks) and the full L4 panorama before refining outwards, and are seamlessly replaced as real LODs arrive. Other players with this mod receive compact height/biome grids and their client writes the coarse LODs directly. Not under a ceiling (the Nether); in the End only the islands, the void stays empty; 0 turns it off |
-| `mapRadius` | 1024 | How far from you the 3D map may lead generation to where it looks, in chunks; 0 turns it off |
-| `terrainFirst` | true | First terrain quickly up to the radius, then the details follow, closest first |
+| `mapRadius` | 1024 | How far from you the 3D map may lead generation to where it looks, in chunks: that of the horizon, or of bare terrain if the horizon is off; 0 turns it off |
+| `terrainFirst` | true | Only where the horizon does not reach (it has trees already): first bare terrain quickly up to the radius, then the details follow, closest first |
 | `structures` | true | Structures in LODs |
 | `sendSavedChunks` | true | Explored chunks become LODs too, read from the save, and are sent again when they change |
 | `performance` | `BALANCED` | How much of the CPU generation may use: `VERY_LOW` (1 thread), `LOW` (an eighth of the cores), `BALANCED` (a quarter), `FAST` (half), `FULL` (all but two) or `CUSTOM`; while the single player game is paused at least `FAST` |

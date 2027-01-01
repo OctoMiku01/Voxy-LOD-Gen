@@ -37,7 +37,7 @@ final class LodConfig {
     boolean mapStructures = true;
     /** Up to this distance (in chunks) LODs include features: trees, flowers, lakes... Further away only terrain */
     int featureRadius = 256;
-    /** First terrain quickly up to the radius, then the details up to featureRadius, closest first; the terrain stays
+    /** Only where the horizon does not reach: first terrain quickly up to the radius, then the details up to featureRadius, closest first; the terrain stays
      *  twice as far ahead. Off: each ring is finished with its details before the next one */
     boolean terrainFirst = true;
     /** Real chunks (explored, with the players' builds) become LODs too, read from the save, and are sent again
