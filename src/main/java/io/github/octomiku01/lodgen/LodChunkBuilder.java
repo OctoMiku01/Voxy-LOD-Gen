@@ -191,11 +191,12 @@ final class LodChunkBuilder {
         }
         Long2ObjectOpenHashMap<GenerationChunkHolder> holders = new Long2ObjectOpenHashMap<>(chunks.size());
         chunks.forEach((key, chunk) -> holders.put((long) key, new LodChunkHolder(chunk, ChunkStatus.FEATURES)));
+        Surroundings surroundings = new Surroundings(chunks, biomes);
         int side = size + 2;
         for (int i = 0; i < side * side; i++) {
             int index = reversed ? side * side - 1 - i : i;
             checkCancelled(cancelled);
-            this.decorate(chunks.get(LodGenerator.pack(minX - 1 + index / side, minZ - 1 + index % side)), holders);
+            this.decorate(chunks.get(LodGenerator.pack(minX - 1 + index / side, minZ - 1 + index % side)), holders, surroundings);
         }
         // Light reaches 15 blocks at most: the decorated ring is enough for the tile to be lit correctly
         checkCancelled(cancelled);
@@ -216,17 +217,77 @@ final class LodChunkBuilder {
     }
 
     // Like vanilla's features step, through a real WorldGenRegion over the chunk and its neighbours
-    private void decorate(ProtoChunk chunk, Long2ObjectOpenHashMap<GenerationChunkHolder> holders) {
+    private void decorate(ProtoChunk chunk, Long2ObjectOpenHashMap<GenerationChunkHolder> holders, Surroundings surroundings) {
         ChunkPos pos = chunk.getPos();
         Heightmap.primeHeightmaps(chunk, EnumSet.of(Heightmap.Types.MOTION_BLOCKING, Heightmap.Types.MOTION_BLOCKING_NO_LEAVES,
                 Heightmap.Types.OCEAN_FLOOR, Heightmap.Types.WORLD_SURFACE));
-        // Features can only reach the direct neighbours (structures come from this.structures, not from the chunks
-        // further out the step asks for), and WorldGenRegion looks up every chunk in the cache right away
+        // Features can only write to the direct neighbours, and WorldGenRegion looks up every chunk in the cache right
+        // away. What they read further out comes from the surroundings
         StaticCache2D<GenerationChunkHolder> neighbours = StaticCache2D.create(pos.x(), pos.z(), FEATURES_STEP.blockStateWriteRadius(),
                 (x, z) -> holders.get(LodGenerator.pack(x, z)));
-        WorldGenRegion region = new WorldGenRegion(this.level, neighbours, FEATURES_STEP, chunk);
+        WorldGenRegion region = new FeatureRegion(this.level, neighbours, chunk, surroundings);
         this.generator.applyBiomeDecoration(region, chunk, this.structures);
         chunk.setPersistedStatus(ChunkStatus.FEATURES);
+    }
+
+    /**
+     * The chunks features may read but not write, 2 to 8 chunks away. Vanilla has them too, though often still empty.
+     * Its own features never look that far, those of some mods do (rivers), and would fail on a chunk that is missing.
+     */
+    private final class Surroundings {
+        private final Long2ObjectOpenHashMap<ProtoChunk> chunks;
+        private final Long2ObjectOpenHashMap<ProtoChunk> biomes;
+        /** Beyond the tile's own chunks, made when first asked for */
+        private final Long2ObjectOpenHashMap<ProtoChunk> outside = new Long2ObjectOpenHashMap<>();
+
+        /**
+         * @param chunks the tile with its terrain
+         * @param biomes the same and one more ring that only has its biomes
+         */
+        Surroundings(Long2ObjectOpenHashMap<ProtoChunk> chunks, Long2ObjectOpenHashMap<ProtoChunk> biomes) {
+            this.chunks = chunks;
+            this.biomes = biomes;
+        }
+
+        ProtoChunk get(int x, int z) {
+            long key = LodGenerator.pack(x, z);
+            ProtoChunk chunk = this.chunks.get(key);
+            if (chunk == null) {
+                chunk = this.outside.get(key);
+            }
+            if (chunk == null) {
+                chunk = this.biomes.get(key);
+                if (chunk != null) {
+                    // Two chunks away at the edge of the tile: real terrain, as everywhere else in it
+                    LodChunkBuilder.this.generateTerrain(chunk, possibleBiomes(chunk));
+                } else {
+                    chunk = new ProtoChunk(new ChunkPos(x, z), UpgradeData.EMPTY, LodChunkBuilder.this.level,
+                            LodChunkBuilder.this.level.palettedContainerFactory(), null);
+                    chunk.setPersistedStatus(ChunkStatus.STRUCTURE_STARTS);
+                }
+                this.outside.put(key, chunk);
+            }
+            return chunk;
+        }
+    }
+
+    private static final class FeatureRegion extends WorldGenRegion {
+        private final Surroundings surroundings;
+
+        FeatureRegion(ServerLevel level, StaticCache2D<GenerationChunkHolder> cache, ProtoChunk center, Surroundings surroundings) {
+            super(level, cache, FEATURES_STEP, center);
+            this.surroundings = surroundings;
+        }
+
+        @Override
+        public @Nullable ChunkAccess getChunk(int x, int z, ChunkStatus status, boolean loadOrGenerate) {
+            int distance = this.getCenter().getChessboardDistance(x, z);
+            if (distance > FEATURES_STEP.blockStateWriteRadius() && distance < FEATURES_STEP.directDependencies().size()
+                    && status.isOrBefore(FEATURES_STEP.directDependencies().get(distance))) {
+                return this.surroundings.get(x, z);
+            }
+            return super.getChunk(x, z, status, loadOrGenerate);
+        }
     }
 
     private static LevelChunkSection[] copy(LevelChunkSection[] sections) {
