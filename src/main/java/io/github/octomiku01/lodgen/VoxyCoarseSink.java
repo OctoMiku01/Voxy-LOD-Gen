@@ -164,6 +164,36 @@ public final class VoxyCoarseSink implements CoarseSink {
         if (columns.isEmpty()) {
             return true;
         }
+        WorldEngine engine = this.world.getOrCreateEngine();
+        if (engine == null || !engine.isLive()) {
+            return false;
+        }
+        int toL4 = WorldEngine.MAX_LOD_LAYER - lvl;
+        RealChunks real = RealChunks.of(engine);
+        for (CoarseSink.Column col : columns) {
+            this.search(engine, real, col.sx() >> toL4, col.sz() >> toL4);
+        }
+        // A group has one parent, so it is all in one area. Held until the sections are linked: a real chunk only finds
+        // what the horizon guessed above it by the links
+        Lock lock = real.horizonLock(columns.getFirst().sx() >> toL4, columns.getFirst().sz() >> toL4);
+        lock.lock();
+        try {
+            return this.writeGroupLocked(lvl, columns);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    private void search(WorldEngine engine, RealChunks real, int x4, int z4) {
+        engine.acquireRef();
+        try {
+            real.search(engine, x4, z4, this.level.getMinSectionY(), this.level.getMaxSectionY());
+        } finally {
+            engine.releaseRef();
+        }
+    }
+
+    private boolean writeGroupLocked(int lvl, java.util.List<CoarseSink.Column> columns) {
         IntArrayList[] written = new IntArrayList[columns.size()];
         for (int i = 0; i < columns.size(); i++) {
             CoarseSink.Column col = columns.get(i);
