@@ -5,9 +5,11 @@ import java.util.Arrays;
 import java.util.IdentityHashMap;
 import java.util.Locale;
 import java.util.Map;
+import net.minecraft.core.BlockPos;
 import net.minecraft.core.Holder;
 import net.minecraft.core.QuartPos;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.level.ChunkPos;
 import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.biome.BiomeSource;
 import net.minecraft.world.level.chunk.ChunkGenerator;
@@ -128,6 +130,12 @@ final class LodHorizonSampler {
     private final @Nullable DensityFunction fastDensity;
     private final @Nullable DensityFunction endIslandField;
     private final MutableContext ctx = new MutableContext();
+
+    private final Holder<Biome>[] recentBiomes = CoarseSink.newBiomes(1024);
+    private final long[] recentBiomeKeys = new long[1024];
+    private final boolean[] recentSpanKnown = new boolean[1024];
+    private final long[] recentSpanKeys = new long[1024];
+    private final int[] recentSpans = new int[2048];
 
     LodHorizonSampler(ServerLevel level, Estimate estimate) {
         this.level = level;
@@ -306,8 +314,7 @@ final class LodHorizonSampler {
                     int wx = originX + vx * step + half;
                     int surface = Math.max(height, this.minY);
                     gridHeights[row + vx] = height;
-                    gridBiomes[row + vx] = this.biomes.getNoiseBiome(QuartPos.fromBlock(wx), QuartPos.fromBlock(surface),
-                            QuartPos.fromBlock(wz), this.randomState.sampler());
+                    gridBiomes[row + vx] = this.biomeAt(wx, surface, wz);
                 }
             }
             return new Grid(gridHeights, null, gridBiomes);
@@ -321,8 +328,7 @@ final class LodHorizonSampler {
                 int height = this.normalHeight(x, z, step);
                 int surface = Math.max(height, this.minY);
                 gridHeights[row + vx] = height;
-                gridBiomes[row + vx] = this.biomes.getNoiseBiome(QuartPos.fromBlock(x), QuartPos.fromBlock(surface),
-                        QuartPos.fromBlock(z), this.randomState.sampler());
+                gridBiomes[row + vx] = this.biomeAt(x, surface, z);
             }
         }
         return new Grid(gridHeights, null, gridBiomes);
@@ -340,14 +346,13 @@ final class LodHorizonSampler {
             int row = vz * size;
             for (int vx = 0; vx < size; vx++) {
                 int x = originX + vx * step + half;
-                this.floatingSpan(x, z, span);
+                this.cellSpan(x, z, span);
                 int top = span[0];
                 int bottom = span[1];
                 tops[row + vx] = top;
                 bottoms[row + vx] = bottom;
                 int sampleY = top > this.minY ? top : Math.max(this.minY, 64);
-                gridBiomes[row + vx] = this.biomes.getNoiseBiome(QuartPos.fromBlock(x), QuartPos.fromBlock(sampleY),
-                        QuartPos.fromBlock(z), this.randomState.sampler());
+                gridBiomes[row + vx] = this.biomeAt(x, sampleY, z);
             }
         }
         return new Grid(tops, bottoms, gridBiomes);
@@ -365,17 +370,54 @@ final class LodHorizonSampler {
             int row = vz * size;
             for (int vx = 0; vx < size; vx++) {
                 int x = originX + vx * step + half;
-                this.ceilingCavernSpan(x, z, span);
+                this.cellSpan(x, z, span);
                 int floor = span[0];
                 int ceiling = span[1];
                 floors[row + vx] = floor;
                 ceilings[row + vx] = ceiling;
                 int sampleY = ceiling > floor ? Math.clamp(floor + 2, this.minY, this.maxY) : Math.clamp(this.seaLevel + 4, this.minY, this.maxY);
-                gridBiomes[row + vx] = this.biomes.getNoiseBiome(QuartPos.fromBlock(x), QuartPos.fromBlock(sampleY),
-                        QuartPos.fromBlock(z), this.randomState.sampler());
+                gridBiomes[row + vx] = this.biomeAt(x, sampleY, z);
             }
         }
         return new Grid(floors, ceilings, gridBiomes);
+    }
+
+    /** Biomes are stored per 4 x 4 x 4 blocks, so neighbouring columns of L1 mostly ask for the same one */
+    private Holder<Biome> biomeAt(int x, int y, int z) {
+        int quartX = QuartPos.fromBlock(x);
+        int quartY = QuartPos.fromBlock(y);
+        int quartZ = QuartPos.fromBlock(z);
+        int slot = quartX & 31 | (quartZ & 31) << 5;
+        long key = BlockPos.asLong(quartX, quartY, quartZ);
+        Holder<Biome> biome = this.recentBiomes[slot];
+        if (biome == null || this.recentBiomeKeys[slot] != key) {
+            biome = this.biomes.getNoiseBiome(quartX, quartY, quartZ, this.randomState.sampler());
+            this.recentBiomes[slot] = biome;
+            this.recentBiomeKeys[slot] = key;
+        }
+        return biome;
+    }
+
+    /** The span of an island or a cavern is that of its noise cell, which covers several columns of a fine grid */
+    private void cellSpan(int x, int z, int[] out) {
+        int cellX = Math.floorDiv(x, this.cellXz);
+        int cellZ = Math.floorDiv(z, this.cellXz);
+        int slot = cellX & 31 | (cellZ & 31) << 5;
+        long key = ChunkPos.pack(cellX, cellZ);
+        if (this.fastDensity != null && this.recentSpanKnown[slot] && this.recentSpanKeys[slot] == key) {
+            out[0] = this.recentSpans[2 * slot];
+            out[1] = this.recentSpans[2 * slot + 1];
+            return;
+        }
+        if (this.mode == HorizonStyles.MODE_FLOATING) {
+            this.floatingSpan(x, z, out);
+        } else {
+            this.ceilingCavernSpan(x, z, out);
+        }
+        this.recentSpanKnown[slot] = true;
+        this.recentSpanKeys[slot] = key;
+        this.recentSpans[2 * slot] = out[0];
+        this.recentSpans[2 * slot + 1] = out[1];
     }
 
     private int normalHeight(int x, int z, int step) {
