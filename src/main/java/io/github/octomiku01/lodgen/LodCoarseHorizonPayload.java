@@ -128,6 +128,9 @@ public record LodCoarseHorizonPayload(ResourceKey<Level> dimension, int level, b
             Holder<Biome>[] biomes = CoarseSink.newBiomes(GRID_SIZE);
             for (int i = 0; i < GRID_SIZE; i++) {
                 int idx = byteSized ? (buf.readByte() & 0xFF) : buf.readVarInt();
+                if (idx < 0 || idx >= paletteSize) {
+                    throw new IllegalArgumentException("Invalid biome palette index: " + idx + " (palette size " + paletteSize + ")");
+                }
                 biomes[i] = palette[idx];
             }
             columns.add(new CoarseSink.Column(sx, sz, heights, secondary, biomes));

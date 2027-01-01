@@ -358,14 +358,14 @@ public final class StructureMarkers {
             long chunk = entry.getKey();
             int x = ChunkPos.getX(chunk);
             int z = ChunkPos.getZ(chunk);
-            if (Math.abs(x - chunkX) <= radius && Math.abs(z - chunkZ) <= radius && border.contains(x, z) && !sent.contains(chunk)
+            if (Math.abs((long) x - chunkX) <= radius && Math.abs((long) z - chunkZ) <= radius && border.contains(x, z) && !sent.contains(chunk)
                     && !store.tooCommon.contains(entry.getValue().id())) {
                 found.add(entry);
             }
         }
         found.sort(Comparator.comparingLong(entry -> {
-            long dx = ChunkPos.getX(entry.getKey()) - nearX;
-            long dz = ChunkPos.getZ(entry.getKey()) - nearZ;
+            long dx = (long) ChunkPos.getX(entry.getKey()) - nearX;
+            long dz = (long) ChunkPos.getZ(entry.getKey()) - nearZ;
             return dx * dx + dz * dz;
         }));
         List<Marker> result = new ArrayList<>(Math.min(max, found.size()));
