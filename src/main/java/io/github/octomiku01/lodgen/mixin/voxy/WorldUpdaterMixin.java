@@ -36,11 +36,36 @@ public abstract class WorldUpdaterMixin {
             return;
         }
         RealChunks real = RealChunks.of(into);
-        Lock lock = real.insertLock(section.x, section.z);
+        if (!lodgen$needsSeeding(into, section)) {
+            Lock lock = real.insertLock(section.x, section.z);
+            lock.lock();
+            try {
+                // Another chunk can have cleared it since, and a shared lock cannot become the exclusive one
+                if (!lodgen$needsSeeding(into, section)) {
+                    lodgen$insertLocked(into, real, section, original, false);
+                    return;
+                }
+            } finally {
+                lock.unlock();
+            }
+        }
+        Lock lock = real.seedLock(section.x, section.z);
         lock.lock();
         try {
-            real.beforeInsert(into, section.x, section.z);
-            boolean newL0 = section.lvl0NonAirCount > 0 && lodgen$seedTargetChain(into, section);
+            lodgen$insertLocked(into, real, section, original, true);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    @Unique
+    private static void lodgen$insertLocked(WorldEngine into, RealChunks real, VoxelizedSection section, Operation<Void> original,
+            boolean seeding) {
+        real.beforeInsert(into, section.x, section.z);
+        // The server's LOD and the chunk Voxy takes from the game can come at the same time. Written together, one could
+        // win in the finer levels and the other one in the coarser ones
+        synchronized (real.sectionLock(section.x, section.y, section.z)) {
+            boolean newL0 = seeding && lodgen$seedTargetChain(into, section);
             original.call(into, section);
             if (section.lvl0NonAirCount == 0) {
                 // When an empty section hits an already-air L0, WorldUpdater breaks out at lvl 0 without touching
@@ -49,8 +74,20 @@ public abstract class WorldUpdaterMixin {
             } else if (newL0) {
                 lodgen$seedMissingSiblings(into, section);
             }
+        }
+    }
+
+    /** Whether this is the first chunk in its L0 section, whose other parts get placeholders from the horizon */
+    @Unique
+    private static boolean lodgen$needsSeeding(WorldEngine into, VoxelizedSection section) {
+        if (section.lvl0NonAirCount == 0) {
+            return false;
+        }
+        WorldSection l0 = into.acquire(0, section.x >> 1, section.y >> 1, section.z >> 1);
+        try {
+            return l0.getNonEmptyChildren() == 0;
         } finally {
-            lock.unlock();
+            l0.release();
         }
     }
 
