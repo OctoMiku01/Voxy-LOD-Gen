@@ -94,7 +94,7 @@ final class LodGenerator {
     private static final int PROGRESS_CELLS = 256;
     private static final int MAX_PROGRESS_RADIUS = 4096;
     /** Moving the map this many chunks restarts the search at the new place */
-    private static final int FOCUS_MOVE = 4;
+    static final int FOCUS_MOVE = 4;
 
     /**
      * Where a player who gets LODs is; published by the server thread. While their 3D map is open, focusRadius is
@@ -162,6 +162,8 @@ final class LodGenerator {
         final Cursor details = new Cursor();
         /** Terrain around where the 3D map looks, while it is open */
         final Cursor focus = new Cursor();
+        /** Whether they get the horizon, which has trees, so bare terrain must not replace it; scheduler thread only */
+        volatile boolean horizon;
         int focusX;
         int focusZ;
         int focusRadius;
@@ -661,6 +663,44 @@ final class LodGenerator {
         return new LodHorizon.Target(viewer.id, viewer.host, viewer.level, viewer.chunkX, viewer.chunkZ, viewer.player, viewer.radius);
     }
 
+    /** Where a player's 3D map looks, no further from them than the server allows, and how far around it the map shows */
+    record Focus(int chunkX, int chunkZ, int radius) {
+    }
+
+    /** Any thread: where the player's 3D map looks in the dimension the horizon is for, null while it is closed */
+    @Nullable Focus mapFocus(LodHorizon.Target target) {
+        if (!this.mapFocus.containsKey(target.id())) {
+            return null;
+        }
+        Viewer viewer = this.viewerOf(target.id());
+        if (viewer == null || viewer.level != target.level()) {
+            return null;
+        }
+        viewer = this.withFocus(viewer, System.currentTimeMillis());
+        return viewer.focusRadius <= 0 ? null : new Focus(viewer.focusX, viewer.focusZ, viewer.focusRadius);
+    }
+
+    /**
+     * Whether a chunk without real LOD is left to the horizon: it has trees, and terrain alone would only take them
+     * away until the details come. Where the cache has the details, those are sent right away
+     *
+     * @param onMap around where the 3D map looks; the horizon goes there as well, however far away it is
+     */
+    private boolean leftToHorizon(Viewer viewer, Progress progress, int chunkX, int chunkZ, boolean onMap) {
+        if (!progress.horizon) {
+            return false;
+        }
+        long dx = chunkX - progress.centerX;
+        long dz = chunkZ - progress.centerZ;
+        return (onMap || dx * dx + dz * dz <= (long) this.config.horizonRadius * this.config.horizonRadius)
+                && (this.cache == null || !this.cache.has(viewer.level.dimension(), chunkX, chunkZ, true));
+    }
+
+    /** Whether the walk for the terrain only sends real chunks and what the cache has, as the horizon covers all of it */
+    private boolean noTerrain(Viewer viewer, Progress progress) {
+        return progress.horizon && this.config.horizonRadius >= viewer.radius;
+    }
+
     /** Whether this player gets the horizon */
     private boolean getsHorizon(Viewer viewer) {
         return this.horizon != null
@@ -965,10 +1005,10 @@ final class LodGenerator {
                 Progress progress = this.progressOf(viewer);
                 String rings = ringStatus(progress.terrain.shownRing, viewer.radius);
                 if (this.config.terrainFirst) {
-                    rings = "terrain " + rings + ", details " + ringStatus(progress.details.shownRing, this.featureRadius(viewer));
+                    rings = (this.noTerrain(viewer, progress) ? "details " : "terrain " + rings + ", details ") + ringStatus(progress.details.shownRing, this.featureRadius(viewer));
                 }
                 if (viewer.focusRadius > 0) {
-                    rings += ", map at " + viewer.focusX * 16 + ", " + viewer.focusZ * 16 + " " + ringStatus(progress.focus.shownRing, viewer.focusRadius);
+                    rings += ", map at " + viewer.focusX * 16 + ", " + viewer.focusZ * 16 + " " + ringStatus(this.mapRing(viewer, progress), viewer.focusRadius);
                 }
                 if (this.getsHorizon(viewer)) {
                     LodHorizon.Status horizon = this.horizon.status(horizonTarget(viewer));
@@ -1043,15 +1083,17 @@ final class LodGenerator {
                 text.append(LodChat.newLine()).append(Component.literal("  This dimension is not supported").withStyle(ChatFormatting.RED));
             } else {
                 Progress progress = this.progressOf(viewer);
-                text.append(LodChat.newLine()).append(LodChat.label(this.config.terrainFirst ? "  Terrain  " : "  Rings  "))
-                        .append(LodChat.progress(progress.terrain.shownRing, viewer.radius));
+                if (!this.config.terrainFirst || !this.noTerrain(viewer, progress)) {
+                    text.append(LodChat.newLine()).append(LodChat.label(this.config.terrainFirst ? "  Terrain  " : "  Rings  "))
+                            .append(LodChat.progress(progress.terrain.shownRing, viewer.radius));
+                }
                 if (this.config.terrainFirst) {
                     text.append(LodChat.newLine()).append(LodChat.label("  Details  "))
                             .append(LodChat.progress(progress.details.shownRing, this.featureRadius(viewer)));
                 }
                 if (viewer.focusRadius > 0) {
                     text.append(LodChat.newLine()).append(LodChat.label("  3D map  "))
-                            .append(LodChat.progress(progress.focus.shownRing, viewer.focusRadius))
+                            .append(LodChat.progress(this.mapRing(viewer, progress), viewer.focusRadius))
                             .append(LodChat.label(" at ")).append(LodChat.value(viewer.focusX * 16 + ", " + viewer.focusZ * 16));
                 }
                 if (this.getsHorizon(viewer)) {
@@ -1132,7 +1174,9 @@ final class LodGenerator {
                 continue;
             }
             Progress progress = this.progressOf(viewer);
-            text.append(LodChat.newLine()).append(LodChat.label("  Terrain  ")).append(LodChat.progress(progress.terrain.shownRing, viewer.radius))
+            boolean details = this.config.terrainFirst && this.noTerrain(viewer, progress);
+            text.append(LodChat.newLine()).append(LodChat.label(details ? "  Details  " : "  Terrain  "))
+                    .append(details ? LodChat.progress(progress.details.shownRing, this.featureRadius(viewer)) : LodChat.progress(progress.terrain.shownRing, viewer.radius))
                     .append(LodChat.separator()).append(LodChat.label("time left ")).append(LodChat.value(timeLeft(progress.secondsLeft)));
             if (viewer.focusRadius > 0) {
                 text.append(LodChat.label("  3D map open at ")).append(LodChat.value(viewer.focusX * 16 + ", " + viewer.focusZ * 16));
@@ -1142,6 +1186,11 @@ final class LodGenerator {
             }
         }
         return text;
+    }
+
+    /** How far the LODs around where the 3D map looks are: the horizon builds them if the player gets it */
+    private int mapRing(Viewer viewer, Progress progress) {
+        return progress.horizon ? this.horizon.mapStatus(horizonTarget(viewer), viewer.focusRadius).ring() : progress.focus.shownRing;
     }
 
     /** Whose progress the status shows: the asking player's, or the only player's when the console asks */
@@ -1442,6 +1491,9 @@ final class LodGenerator {
                     && ChunkTrackingView.isWithinDistance(progress.centerX, progress.centerZ, progress.viewDistance, chunkX, chunkZ, false)) {
                 continue;
             }
+            if (!task.features && task.savedAt == 0 && this.leftToHorizon(other, progress, chunkX, chunkZ, false)) {
+                continue;
+            }
             int wanted = this.wanted(task, progress);
             if (wanted == 0) {
                 continue;
@@ -1581,7 +1633,7 @@ final class LodGenerator {
                 if (terrainFirst) {
                     // First the terrain, later the details replace it: both are work. If the cache has the details,
                     // the terrain step brings them already
-                    boolean terrainNeeded = terrain && !progress.isDone(chunkKey, false);
+                    boolean terrainNeeded = terrain && !progress.isDone(chunkKey, false) && !this.leftToHorizon(viewer, progress, chunkX, chunkZ, false);
                     if (terrainNeeded) {
                         left[cachedTerrain ? 3 : 0] += weight;
                     }
@@ -1592,7 +1644,7 @@ final class LodGenerator {
                     if (!progress.isDone(chunkKey, true)) {
                         left[cachedDetails ? 3 : 1] += weight;
                     }
-                } else if (!progress.isDone(chunkKey, false)) {
+                } else if (!progress.isDone(chunkKey, false) && !this.leftToHorizon(viewer, progress, chunkX, chunkZ, false)) {
                     left[cachedTerrain ? 3 : 0] += weight;
                 }
             }
@@ -1660,6 +1712,12 @@ final class LodGenerator {
         int minRing = Math.max(1, (int) (viewDistance / Math.sqrt(2)));
         BorderBounds border = BorderBounds.of(viewer.level, this.config);
         boolean borderGrew = !progress.border.covers(border);
+        boolean horizon = this.getsHorizon(viewer) && this.horizon.available(horizonTarget(viewer));
+        if (progress.horizon != horizon) {
+            // The walks may have left terrain to the horizon that has to be built now, or the other way round
+            progress.horizon = horizon;
+            progress.rescan = true;
+        }
         progress.border = border;
         if (progress.terrain.ring < 0 || progress.rescan || borderGrew || progress.viewDistance != viewDistance
                 || Math.max(Math.abs(viewer.chunkX - progress.centerX), Math.abs(viewer.chunkZ - progress.centerZ)) >= RESCAN_DISTANCE) {
@@ -1776,7 +1834,7 @@ final class LodGenerator {
                     continue;
                 }
                 features = false;
-            } else if (progress.isDone(key, features)) {
+            } else if (progress.isDone(key, features) || !features && this.leftToHorizon(viewer, progress, chunkX, chunkZ, cursor == progress.focus)) {
                 continue;
             }
 
