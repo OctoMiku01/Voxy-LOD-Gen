@@ -440,6 +440,9 @@ public final class VoxyCoarseSink implements CoarseSink {
                             long voxel;
                             if (g == null) {
                                 voxel = litAir;
+                            } else if (y + scale <= this.minY) {
+                                // Sections of the coarse levels reach far below the world, down to y -512 for L4
+                                voxel = darkAir;
                             } else if (mode == HorizonStyles.MODE_CEILING) {
                                 voxel = y > this.roofY ? airAboveRoof : computeCeilingVoxel(y, scale, h, secH, seaLevel, g, bId, treeCanopyBottom, treeTop, hasTrunk,
                                         bedrockId, fluidIsLava);
