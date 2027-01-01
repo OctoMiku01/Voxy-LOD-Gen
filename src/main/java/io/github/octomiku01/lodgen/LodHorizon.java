@@ -93,6 +93,13 @@ final class LodHorizon {
             new Pass(1, 192),
             new Pass(3, 1024),
     };
+    /** Where the 3D map looks, as far as LodGenerator.MAX_FOCUS_RADIUS lets it ask */
+    private static final Pass[] FOCUS_PASSES = {
+            new Pass(4, Integer.MAX_VALUE),
+            new Pass(3, Integer.MAX_VALUE),
+            new Pass(2, Integer.MAX_VALUE),
+            new Pass(1, Integer.MAX_VALUE),
+    };
     private static final int PANORAMA_LAST_STAGE = 4;
     private static final int NEAR_DETAIL_LAST_STAGE = 7;
 
@@ -103,6 +110,29 @@ final class LodHorizon {
     }
 
     private record GridKey(ResourceKey<Level> dimension, int lvl, int sx, int sz) {
+    }
+
+    /** Where a walk through passes around a center is */
+    private static final class Walk {
+        int centerChunkX;
+        int centerChunkZ;
+        /** Index into the passes; their number when all are done */
+        int stage;
+        int ring;
+        int index;
+        int inFlight;
+
+        void start(int chunkX, int chunkZ) {
+            this.centerChunkX = chunkX;
+            this.centerChunkZ = chunkZ;
+            this.stage = 0;
+            this.ring = 0;
+            this.index = 0;
+        }
+
+        int distanceTo(int chunkX, int chunkZ) {
+            return Math.max(Math.abs(chunkX - this.centerChunkX), Math.abs(chunkZ - this.centerChunkZ));
+        }
     }
 
     /** One player's coarse horizon progress in one dimension */
@@ -121,13 +151,12 @@ final class LodHorizon {
         int retries;
         boolean unsaved;
         boolean started;
-        int centerChunkX;
-        int centerChunkZ;
-        /** Active refinement stage index into {@link #PASSES}; {@code PASSES.length} when all passes are done */
-        int passStage;
-        int passRing;
-        int passIndex;
-        int passInFlight;
+        /** Through {@link #PASSES} around the player */
+        final Walk walk = new Walk();
+        /** Through {@link #FOCUS_PASSES} around where their 3D map looks, while it is open */
+        final Walk focusWalk = new Walk();
+        /** Of the area {@link #focusWalk} is for; 0 to start it again */
+        int focusRadius;
         BorderBounds border = BorderBounds.EVERYWHERE;
         double tokens;
         long lastRefill;
@@ -157,11 +186,7 @@ final class LodHorizon {
 
         void resetWalk(int chunkX, int chunkZ) {
             this.started = true;
-            this.centerChunkX = chunkX;
-            this.centerChunkZ = chunkZ;
-            this.passStage = 0;
-            this.passRing = 0;
-            this.passIndex = 0;
+            this.walk.start(chunkX, chunkZ);
             for (int lvl = 1; lvl <= 4; lvl++) {
                 this.failed[lvl].clear();
             }
@@ -174,6 +199,7 @@ final class LodHorizon {
                 this.sent[lvl].clear();
             }
             this.started = false;
+            this.focusRadius = 0;
         }
 
         boolean skips(int lvl, long key) {
@@ -192,7 +218,11 @@ final class LodHorizon {
         boolean needsRecenter(Target target, BorderBounds currentBorder) {
             return !this.started
                     || !this.border.covers(currentBorder)
-                    || Math.max(Math.abs(target.chunkX() - this.centerChunkX), Math.abs(target.chunkZ() - this.centerChunkZ)) >= RECENTER_DISTANCE;
+                    || this.walk.distanceTo(target.chunkX(), target.chunkZ()) >= RECENTER_DISTANCE;
+        }
+
+        boolean needsFocus(LodGenerator.Focus focus) {
+            return this.focusRadius != focus.radius() || this.focusWalk.distanceTo(focus.chunkX(), focus.chunkZ()) >= LodGenerator.FOCUS_MOVE;
         }
     }
 
@@ -202,7 +232,7 @@ final class LodHorizon {
     private record Receipt(UUID player, HorizonReceiptPayload payload) {
     }
 
-    private record Job(Watcher watcher, Target target, int lvl, int px, int pz, long key) {
+    private record Job(Watcher watcher, Walk walk, Target target, int lvl, int px, int pz, long key) {
     }
 
     private final LodGenerator generator;
@@ -314,11 +344,22 @@ final class LodHorizon {
             if (!host && watcher.tokensAt(System.currentTimeMillis(), this.config.maxHorizonChunksPerSecondPerPlayer) < tokens) {
                 continue;
             }
-            if (watcher.passStage <= PANORAMA_LAST_STAGE || watcher.needsRecenter(target, BorderBounds.of(target.level(), this.config))) {
+            if (this.focusPending(target, watcher) || watcher.walk.stage <= PANORAMA_LAST_STAGE || watcher.needsRecenter(target, BorderBounds.of(target.level(), this.config))) {
                 return true;
             }
         }
         return false;
+    }
+
+    /** Whether there is still horizon to build where the player's 3D map looks. Guarded by this */
+    private boolean focusPending(Target target, Watcher watcher) {
+        LodGenerator.@Nullable Focus focus = this.generator.mapFocus(target);
+        return focus != null && (watcher.needsFocus(focus) || watcher.focusWalk.stage < FOCUS_PASSES.length);
+    }
+
+    /** Whether the player gets their horizon; not if Voxy on this side does not take it. Terrain has to fill in then */
+    synchronized boolean available(Target target) {
+        return this.schedulingErrors.get() < MAX_LOGGED_ERRORS && !(target.host() && this.watcherOf(target).sinkUnavailable);
     }
 
     /** Whether any active player is currently sharpening mid-field L3 -> L2 -> L1 around them */
@@ -326,7 +367,7 @@ final class LodHorizon {
         List<Target> targets = this.generator.horizonTargets();
         for (Target target : targets) {
             Watcher watcher = this.watcherOf(target);
-            if (watcher.passStage > PANORAMA_LAST_STAGE && watcher.passStage <= NEAR_DETAIL_LAST_STAGE) {
+            if (watcher.walk.stage > PANORAMA_LAST_STAGE && watcher.walk.stage <= NEAR_DETAIL_LAST_STAGE) {
                 return true;
             }
         }
@@ -338,7 +379,7 @@ final class LodHorizon {
         List<Target> targets = this.generator.horizonTargets();
         for (Target target : targets) {
             Watcher watcher = this.watcherOf(target);
-            if (watcher.passStage < PASSES.length || watcher.needsRecenter(target, BorderBounds.of(target.level(), this.config))) {
+            if (this.focusPending(target, watcher) || watcher.walk.stage < PASSES.length || watcher.needsRecenter(target, BorderBounds.of(target.level(), this.config))) {
                 return true;
             }
         }
@@ -381,20 +422,30 @@ final class LodHorizon {
             lvl = 4;
             ring = -1;
             passToRing = this.toRing;
-        } else if (watcher.passStage >= PASSES.length) {
+        } else if (watcher.walk.stage >= PASSES.length) {
             lvl = 0;
             ring = this.toRing + 1;
             passToRing = this.toRing;
         } else {
-            Pass pass = PASSES[watcher.passStage];
+            Pass pass = PASSES[watcher.walk.stage];
             lvl = pass.lvl();
             passToRing = Math.min(this.toRing, pass.maxRadiusChunks());
             int cellChunks = parentCellChunks(lvl);
-            ring = Math.min(passToRing, watcher.passRing * cellChunks);
+            ring = Math.min(passToRing, watcher.walk.ring * cellChunks);
         }
         this.updateRate();
         int doneChunks = watcher.done[4].size() * 1024;
         return new Status(lvl, ring, passToRing, doneChunks, this.rate, lvl == 0 ? null : this.lastWaiting);
+    }
+
+    /** How far the horizon is where the player's 3D map looks */
+    synchronized Status mapStatus(Target target, int radius) {
+        Watcher watcher = this.watcherOf(target);
+        Walk walk = watcher.focusWalk;
+        boolean done = watcher.focusRadius != 0 && walk.stage >= FOCUS_PASSES.length;
+        int lvl = done ? 0 : FOCUS_PASSES[Math.min(walk.stage, FOCUS_PASSES.length - 1)].lvl();
+        int ring = done ? radius + 1 : watcher.focusRadius == 0 ? -1 : Math.min(radius, walk.ring * parentCellChunks(lvl));
+        return new Status(lvl, ring, radius, 0, this.rate, done ? null : this.lastWaiting);
     }
 
     synchronized void clearAll(MinecraftServer server, UUID id, boolean host) {
@@ -410,6 +461,7 @@ final class LodHorizon {
                 }
                 watcher.unsaved = true;
                 watcher.started = false;
+                watcher.focusRadius = 0;
             } else {
                 Identifier name = key.identifier();
                 try {
@@ -429,6 +481,7 @@ final class LodHorizon {
         }
         watcher.unsaved = true;
         watcher.started = false;
+        watcher.focusRadius = 0;
     }
 
     private void run() {
@@ -619,7 +672,7 @@ final class LodHorizon {
 
     private synchronized void completeJob(Job job, Result result) {
         Watcher watcher = job.watcher;
-        watcher.passInFlight = Math.max(0, watcher.passInFlight - 1);
+        job.walk.inFlight = Math.max(0, job.walk.inFlight - 1);
         switch (result) {
             case DONE -> {
                 watcher.done[job.lvl].add(job.key);
@@ -632,7 +685,13 @@ final class LodHorizon {
                 watcher.sent[job.lvl].remove(job.key);
                 watcher.failed[job.lvl].add(job.key);
             }
-            case NOT_NOW -> watcher.started = false;
+            case NOT_NOW -> {
+                if (job.walk == watcher.walk) {
+                    watcher.started = false;
+                } else {
+                    watcher.focusRadius = 0;
+                }
+            }
         }
     }
 
@@ -695,49 +754,75 @@ final class LodHorizon {
         boolean recenter = watcher.needsRecenter(target, border);
         watcher.border = border;
         if (recenter) {
-            if (watcher.passInFlight > 0) {
+            if (watcher.walk.inFlight > 0) {
                 return null;
             }
             watcher.resetWalk(target.chunkX(), target.chunkZ());
             watcher.retries = 0;
         }
 
-        while (watcher.passStage < PASSES.length) {
-            Pass pass = PASSES[watcher.passStage];
+        LodGenerator.@Nullable Focus focus = this.generator.mapFocus(target);
+        if (focus != null && this.focusPending(target, watcher)) {
+            // The two walks never overlap: a coarser section finished late would cover the finer one of the other walk
+            if (watcher.walk.inFlight > 0) {
+                return null;
+            }
+            if (watcher.needsFocus(focus)) {
+                if (watcher.focusWalk.inFlight > 0) {
+                    return null;
+                }
+                watcher.focusWalk.start(focus.chunkX(), focus.chunkZ());
+                watcher.focusRadius = focus.radius();
+            }
+            @Nullable Job job = this.nextOn(watcher.focusWalk, FOCUS_PASSES, watcher.focusRadius, target, watcher, border);
+            if (job != null || watcher.focusWalk.stage < FOCUS_PASSES.length) {
+                return job;
+            }
+        }
+        if (watcher.focusWalk.inFlight > 0) {
+            return null;
+        }
+        return this.nextOn(watcher.walk, PASSES, this.toRing, target, watcher, border);
+    }
+
+    /** The next section of a walk through the passes, at most {@code reach} chunks away from its center */
+    private @Nullable Job nextOn(Walk walk, Pass[] passes, int reach, Target target, Watcher watcher, BorderBounds border) {
+        while (walk.stage < passes.length) {
+            Pass pass = passes[walk.stage];
             int lvl = pass.lvl();
-            int radiusChunks = Math.min(this.toRing, pass.maxRadiusChunks());
+            int radiusChunks = Math.min(reach, pass.maxRadiusChunks());
             int cellChunks = parentCellChunks(lvl);
             int cellShift = parentCellShift(lvl);
             int maxRing = (radiusChunks + cellChunks - 1) / cellChunks;
-            int centerPx = watcher.centerChunkX >> cellShift;
-            int centerPz = watcher.centerChunkZ >> cellShift;
+            int centerPx = walk.centerChunkX >> cellShift;
+            int centerPz = walk.centerChunkZ >> cellShift;
             long maxRadiusSq = (long) (radiusChunks + cellChunks) * (radiusChunks + cellChunks);
 
-            if (watcher.passRing > maxRing) {
-                if (watcher.passInFlight > 0) {
+            if (walk.ring > maxRing) {
+                if (walk.inFlight > 0) {
                     return null;
                 }
-                watcher.passStage++;
-                watcher.passRing = 0;
-                watcher.passIndex = 0;
-                if (watcher.passStage == PASSES.length && watcher.hasFailed() && watcher.retries < MAX_RETRIES) {
+                walk.stage++;
+                walk.ring = 0;
+                walk.index = 0;
+                if (walk == watcher.walk && walk.stage == passes.length && watcher.hasFailed() && watcher.retries < MAX_RETRIES) {
                     watcher.retries++;
-                    watcher.resetWalk(watcher.centerChunkX, watcher.centerChunkZ);
+                    watcher.resetWalk(walk.centerChunkX, walk.centerChunkZ);
                 }
                 continue;
             }
 
             int px;
             int pz;
-            if (watcher.passRing == 0) {
+            if (walk.ring == 0) {
                 px = centerPx;
                 pz = centerPz;
-                watcher.passRing = 1;
-                watcher.passIndex = 0;
+                walk.ring = 1;
+                walk.index = 0;
             } else {
-                int r = watcher.passRing;
+                int r = walk.ring;
                 int side = 2 * r;
-                int i = watcher.passIndex;
+                int i = walk.index;
                 if (i < side) {
                     px = centerPx - r + i;
                     pz = centerPz - r;
@@ -751,9 +836,9 @@ final class LodHorizon {
                     px = centerPx - r;
                     pz = centerPz + r - (i - 3 * side);
                 }
-                if (++watcher.passIndex >= 4 * side) {
-                    watcher.passIndex = 0;
-                    watcher.passRing++;
+                if (++walk.index >= 4 * side) {
+                    walk.index = 0;
+                    walk.ring++;
                 }
             }
 
@@ -763,8 +848,8 @@ final class LodHorizon {
             }
             int midChunkX = (px << cellShift) + (cellChunks >> 1);
             int midChunkZ = (pz << cellShift) + (cellChunks >> 1);
-            long dx = midChunkX - watcher.centerChunkX;
-            long dz = midChunkZ - watcher.centerChunkZ;
+            long dx = midChunkX - walk.centerChunkX;
+            long dz = midChunkZ - walk.centerChunkZ;
             if (dx * dx + dz * dz > maxRadiusSq) {
                 continue;
             }
@@ -775,20 +860,20 @@ final class LodHorizon {
                 int cols = lvl == 4 ? 1 : 4;
                 double cost = cols * TOKENS_PER_COLUMN;
                 if (watcher.tokens < cost) {
-                    if (watcher.passRing == 1 && watcher.passIndex == 0 && px == centerPx && pz == centerPz) {
-                        watcher.passRing = 0;
-                    } else if (watcher.passIndex == 0) {
-                        watcher.passRing--;
-                        watcher.passIndex = Math.max(0, 8 * watcher.passRing - 1);
+                    if (walk.ring == 1 && walk.index == 0 && px == centerPx && pz == centerPz) {
+                        walk.ring = 0;
+                    } else if (walk.index == 0) {
+                        walk.ring--;
+                        walk.index = Math.max(0, 8 * walk.ring - 1);
                     } else {
-                        watcher.passIndex--;
+                        walk.index--;
                     }
                     return null;
                 }
                 watcher.tokens -= cost;
             }
-            watcher.passInFlight++;
-            return new Job(watcher, target, lvl, px, pz, key);
+            walk.inFlight++;
+            return new Job(watcher, walk, target, lvl, px, pz, key);
         }
         return null;
     }
@@ -850,10 +935,10 @@ final class LodHorizon {
             StringBuilder progress = new StringBuilder();
             for (Map<ResourceKey<Level>, Watcher> byDimension : this.watchers.values()) {
                 for (Watcher watcher : byDimension.values()) {
-                    if (watcher.started && watcher.passStage < PASSES.length) {
-                        Pass pass = PASSES[watcher.passStage];
+                    if (watcher.started && watcher.walk.stage < PASSES.length) {
+                        Pass pass = PASSES[watcher.walk.stage];
                         int maxR = Math.min(this.toRing, pass.maxRadiusChunks());
-                        int chunkRing = Math.min(maxR, watcher.passRing * parentCellChunks(pass.lvl()));
+                        int chunkRing = Math.min(maxR, watcher.walk.ring * parentCellChunks(pass.lvl()));
                         progress.append(progress.isEmpty() ? "" : ", ")
                                 .append("L").append(pass.lvl()).append(" ring ").append(chunkRing).append("/").append(maxR);
                     }
