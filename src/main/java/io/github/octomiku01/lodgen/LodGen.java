@@ -7,9 +7,11 @@ import java.util.Locale;
 import java.util.function.Supplier;
 import net.fabricmc.api.ModInitializer;
 import net.fabricmc.fabric.api.command.v2.CommandRegistrationCallback;
+import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLevelEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
 import net.fabricmc.fabric.api.networking.v1.PayloadTypeRegistry;
+import net.fabricmc.fabric.api.networking.v1.ServerPlayConnectionEvents;
 import net.fabricmc.fabric.api.networking.v1.ServerPlayNetworking;
 import net.minecraft.ChatFormatting;
 import net.minecraft.commands.CommandSourceStack;
@@ -68,6 +70,17 @@ public class LodGen implements ModInitializer {
             if (generator != null) {
                 generator.setMapFocus(context.player(), payload);
             }
+        });
+        ServerPlayConnectionEvents.DISCONNECT.register((handler, server) -> {
+            if (generator != null) {
+                generator.onPlayerDisconnect(handler.getPlayer().getUUID());
+            }
+        });
+        ServerLevelEvents.UNLOAD.register((server, level) -> {
+            if (generator != null) {
+                generator.onWorldUnload(level.dimension());
+            }
+            StructureMarkers.unload(level.dimension());
         });
 
         ServerLifecycleEvents.SERVER_STARTED.register(server -> {
@@ -129,7 +142,7 @@ public class LodGen implements ModInitializer {
                         .then(Commands.literal("compare").executes(LodGen::compare))
                         .then(performanceCommand())
                         .then(Commands.literal("pregen").requires(LodPermissions.require(LodPermissions.PREGEN))
-                                .executes(context -> pregen(context, LodPregen.defaultRadius(LodConfig.load())))
+                                .executes(context -> pregen(context, LodPregen.defaultRadius(LodConfig.read())))
                                 .then(Commands.literal("stop").executes(context -> reply(context, LodPregen.stop())))
                                 .then(Commands.argument("radius", IntegerArgumentType.integer(1, 8192))
                                         .executes(context -> pregen(context, IntegerArgumentType.getInteger(context, "radius")))))
@@ -190,7 +203,7 @@ public class LodGen implements ModInitializer {
     }
 
     private static int showPerformance(CommandContext<CommandSourceStack> context) {
-        LodConfig config = LodConfig.load();
+        LodConfig config = LodConfig.read();
         MutableComponent text = LodChat.tag().append(Component.literal("Performance  ").withStyle(ChatFormatting.WHITE, ChatFormatting.BOLD))
                 .append(LodChat.value(config.performance.name().toLowerCase(Locale.ROOT)))
                 .append(LodChat.label(" (" + config.workerThreads() + " of " + LodPerformance.CORES + " threads)"));
@@ -240,7 +253,7 @@ public class LodGen implements ModInitializer {
 
     // Prepares the structures and the horizon around where the command runs, see LodPregen
     private static int pregen(CommandContext<CommandSourceStack> context, int radius) {
-        return reply(context, LodPregen.start(context.getSource(), generator, LodConfig.load(), radius));
+        return reply(context, LodPregen.start(context.getSource(), generator, LodConfig.read(), radius));
     }
 
     private static int setPaused(CommandContext<CommandSourceStack> context, boolean paused) {
@@ -298,7 +311,7 @@ public class LodGen implements ModInitializer {
 
     // Measures generation speed around where the command runs, see LodBench
     private static int bench(CommandContext<CommandSourceStack> context, int radius) {
-        LodBench.start(context.getSource(), radius, LodConfig.load(), generator);
+        LodBench.start(context.getSource(), radius, LodConfig.read(), generator);
         return 1;
     }
 

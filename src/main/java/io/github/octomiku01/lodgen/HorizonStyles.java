@@ -28,6 +28,8 @@ import net.minecraft.tags.BiomeTags;
 import net.minecraft.tags.BlockTags;
 import net.minecraft.tags.TagKey;
 import net.minecraft.util.RandomSource;
+import net.minecraft.util.valueproviders.IntProvider;
+import net.minecraft.util.valueproviders.IntProviders;
 import net.minecraft.world.level.Level;
 import net.minecraft.world.level.biome.Biome;
 import net.minecraft.world.level.biome.Biomes;
@@ -259,7 +261,10 @@ public final class HorizonStyles {
         int normalY = mode == MODE_CEILING ? Math.min(maxY - 8, Math.max(minY + 16, seaLevel + 6))
                 : mode == MODE_FLOATING ? Math.min(maxY - 16, Math.max(minY + 48, 64))
                 : Math.min(maxY - 16, Math.max(minY + 16, seaLevel + 8));
-        int midHighY = Math.min(maxY - 8, normalY + 44);
+        boolean isBadlandsBiome = biome.is(BiomeTags.IS_BADLANDS);
+        int midHighY = isBadlandsBiome
+                ? Math.min(maxY - 8, Math.max(normalY + 6, seaLevel + 12))
+                : Math.min(maxY - 8, normalY + 44);
         int highY = Math.min(maxY - 8, normalY + 88);
         // Rules treat the ground just below the water differently from the sea floor
         boolean ocean = biome.is(BiomeTags.IS_OCEAN) || biome.is(BiomeTags.IS_DEEP_OCEAN);
@@ -277,18 +282,23 @@ public final class HorizonStyles {
                 ? evalRule(ruleJson, biome, underwaterY, 1, 32, true, frozenWater, seaLevel, surface)
                 : EvalResult.NONE;
 
-        boolean badlands = topRes.badlands || fillerRes.badlands || highRes.badlands || biome.is(BiomeTags.IS_BADLANDS);
+        boolean badlands = topRes.badlands || fillerRes.badlands || highRes.badlands || isBadlandsBiome;
 
         BlockState top = pickBlock(topRes.state, fallbackTop(biome, mode, defaultBlock, snowy));
         BlockState filler = pickBlock(fillerRes.state, fallbackFiller(biome, mode, defaultBlock, top));
         BlockState underwater = pickBlock(waterRes.state, fallbackUnderwater(biome, defaultBlock));
         BlockState deep = defaultBlock;
 
+        // Detect an elevation band where the surface changes (e.g. badlands terracotta mesas, rocky or snowy peaks)
         BlockState highTop = top;
         int highElevationY = NO_HIGH_BAND;
         BlockState midState = pickBlock(midHighRes.state, null);
         BlockState highState = pickBlock(highRes.state, null);
-        if (midState != null && midState != top) {
+        boolean highIsSnow = highState != null && (highState.is(Blocks.SNOW_BLOCK) || highState.is(Blocks.POWDER_SNOW) || highState.is(BlockTags.ICE));
+        if (highIsSnow && highState != top && !isBadlandsBiome) {
+            highTop = highState;
+            highElevationY = midState != null && midState.equals(highState) ? midHighY : highY;
+        } else if (midState != null && midState != top) {
             highTop = midState;
             highElevationY = midHighY;
         } else if (highState != null && highState != top) {
@@ -915,6 +925,7 @@ public final class HorizonStyles {
 
     private static double estimatePlacementCount(List<PlacementModifier> modifiers) {
         double count = 1.0;
+        RandomSource random = RandomSource.create(0x5EEDL);
         for (PlacementModifier mod : modifiers) {
             try {
                 JsonElement json = PlacementModifier.CODEC.encodeStart(JsonOps.INSTANCE, mod).result().orElse(null);
@@ -927,7 +938,7 @@ public final class HorizonStyles {
                     continue;
                 }
                 switch (type) {
-                    case "minecraft:count", "minecraft:count_on_every_layer" -> count *= estimateIntProviderJson(obj.get("count"));
+                    case "minecraft:count", "minecraft:count_on_every_layer" -> count *= estimateIntProviderJson(obj.get("count"), random);
                     case "minecraft:rarity_filter" -> {
                         int chance = intVal(obj, "chance", 1);
                         if (chance > 0) {
@@ -953,20 +964,25 @@ public final class HorizonStyles {
         return count;
     }
 
-    private static double estimateIntProviderJson(@Nullable JsonElement elem) {
+    private static double estimateIntProviderJson(@Nullable JsonElement elem, RandomSource random) {
         if (elem == null) {
             return 1.0;
         }
         if (elem.isJsonPrimitive()) {
             return elem.getAsDouble();
         }
+        IntProvider provider = IntProviders.CODEC.parse(JsonOps.INSTANCE, elem).result().orElse(null);
+        if (provider != null) {
+            return averageIntProvider(provider, random);
+        }
         if (elem.isJsonObject()) {
             JsonObject obj = elem.getAsJsonObject();
-            if (obj.has("value") && obj.get("value").isJsonObject()) {
-                JsonObject v = obj.getAsJsonObject("value");
-                if (v.has("min_inclusive") && v.has("max_inclusive")) {
-                    return 0.5 * (v.get("min_inclusive").getAsDouble() + v.get("max_inclusive").getAsDouble());
-                }
+            JsonObject range = obj.has("value") && obj.get("value").isJsonObject() ? obj.getAsJsonObject("value") : obj;
+            if (range.has("mean")) {
+                return range.get("mean").getAsDouble();
+            }
+            if (range.has("min_inclusive") && range.has("max_inclusive")) {
+                return 0.5 * (range.get("min_inclusive").getAsDouble() + range.get("max_inclusive").getAsDouble());
             }
             if (obj.has("distribution") && obj.get("distribution").isJsonArray()) {
                 JsonArray arr = obj.getAsJsonArray("distribution");
@@ -976,7 +992,7 @@ public final class HorizonStyles {
                     if (item.isJsonObject()) {
                         JsonObject entry = item.getAsJsonObject();
                         double w = doubleVal(entry, "weight", 1.0);
-                        vSum += w * estimateIntProviderJson(entry.get("data"));
+                        vSum += w * estimateIntProviderJson(entry.get("data"), random);
                         wSum += w;
                     }
                 }
@@ -984,6 +1000,18 @@ public final class HorizonStyles {
             }
         }
         return 1.0;
+    }
+
+    private static double averageIntProvider(IntProvider provider, RandomSource random) {
+        if (provider.minInclusive() == provider.maxInclusive()) {
+            return provider.minInclusive();
+        }
+        int samples = 1024; // Rare trees are often a 5 % chance of one
+        double sum = 0.0;
+        for (int i = 0; i < samples; i++) {
+            sum += provider.sample(random);
+        }
+        return sum / samples;
     }
 
     static int stateId(BlockState state) {

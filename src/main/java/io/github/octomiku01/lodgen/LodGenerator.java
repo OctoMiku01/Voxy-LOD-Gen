@@ -523,6 +523,8 @@ final class LodGenerator {
     /** Who gets the horizon: the host, and players whose client can build it; published by the server thread */
     private volatile List<LodHorizon.Target> horizonTargets = List.of();
     private final Map<UUID, MapFocus> mapFocus = new ConcurrentHashMap<>();
+    /** Last player connection that already reported its Voxy marker, so a client cannot spam resets */
+    private final Map<UUID, Object> markerConnections = new ConcurrentHashMap<>();
     /** When each player last asked for the 3D map's progress view, and when they last got it (scheduler thread only) */
     private final Map<UUID, Long> progressAsked = new ConcurrentHashMap<>();
     private final Map<UUID, Long> progressSent = new HashMap<>();
@@ -592,16 +594,6 @@ final class LodGenerator {
             spots.add(new Spot(viewer.level, viewer.chunkX, viewer.chunkZ));
         }
         return spots;
-    }
-
-    /** Whether this player already got a real LOD of the chunk in their dimension (generated or read from the save) */
-    boolean hasReal(LodHorizon.Target target, long key) {
-        Viewer viewer = this.viewerOf(target.id());
-        if (viewer == null || viewer.level != target.level()) {
-            return false;
-        }
-        Progress progress = this.progressOf(viewer);
-        return progress.isDone(key, false) || progress.hasSaved(key, 1);
     }
 
     /** Whether Voxy runs in this game instance */
@@ -716,10 +708,11 @@ final class LodGenerator {
         if (focus == null || viewer.mapRadius <= 0 || focus.dimension != viewer.level.dimension() || now - focus.time >= FOCUS_TIMEOUT_MILLIS) {
             return viewer;
         }
-        // Not further from the player than the server allows
-        int dx = focus.chunkX - viewer.chunkX;
-        int dz = focus.chunkZ - viewer.chunkZ;
-        double scale = Math.min(1.0, viewer.mapRadius / Math.max(1.0, Math.max(Math.abs(dx), Math.abs(dz))));
+        // Not further from the player than the server allows (in long so extreme coordinates cannot overflow int)
+        long dx = (long) focus.chunkX - viewer.chunkX;
+        long dz = (long) focus.chunkZ - viewer.chunkZ;
+        long maxDelta = Math.max(Math.abs(dx), Math.abs(dz));
+        double scale = maxDelta <= viewer.mapRadius ? 1.0 : (double) viewer.mapRadius / maxDelta;
         return new Viewer(viewer.id, viewer.name, viewer.host, viewer.level, viewer.chunkX, viewer.chunkZ, viewer.yaw, viewer.viewDistance,
                 viewer.player, viewer.chunkX + (int) Math.round(dx * scale), viewer.chunkZ + (int) Math.round(dz * scale), focus.radius,
                 viewer.fullReach, viewer.radius, viewer.mapRadius);
@@ -734,6 +727,10 @@ final class LodGenerator {
             return;
         }
         long now = System.currentTimeMillis();
+        this.mapFocus.values().removeIf(focus -> now - focus.time >= FOCUS_TIMEOUT_MILLIS);
+        if (this.mapFocus.isEmpty()) {
+            return;
+        }
         for (ServerPlayer player : this.server.getPlayerList().getPlayers()) {
             MapFocus focus = this.mapFocus.get(player.getUUID());
             // Clients of older versions only know the list without where the players look
@@ -758,6 +755,10 @@ final class LodGenerator {
      */
     private void sendMapStructures(long now) {
         if (!this.config.mapStructures || this.mapFocus.isEmpty()) {
+            return;
+        }
+        this.mapFocus.values().removeIf(focus -> now - focus.time >= FOCUS_TIMEOUT_MILLIS);
+        if (this.mapFocus.isEmpty()) {
             return;
         }
         // Who left forgets them, so they get all again when they come back
@@ -907,14 +908,85 @@ final class LodGenerator {
         return true;
     }
 
+    /** Server thread: a player left the server; flush dirty progress and drop per-player state from memory */
+    void onPlayerDisconnect(UUID id) {
+        this.markerConnections.remove(id);
+        this.mapFocus.remove(id);
+        this.progressAsked.remove(id);
+        this.loads.remove(id);
+        this.viewers = this.viewers.stream().filter(v -> !v.id.equals(id)).toList();
+        this.horizonTargets = this.horizonTargets.stream().filter(t -> !t.id().equals(id)).toList();
+        Map<ResourceKey<Level>, Progress> byDim = this.progress.remove(id);
+        LodHorizon h = this.horizon;
+        if ((byDim != null && !byDim.isEmpty()) || h != null) {
+            List<Progress> toSave = byDim == null ? List.of() : List.copyOf(byDim.values());
+            Thread thread = new LodWorkerThread(() -> {
+                toSave.forEach(Progress::save);
+                if (h != null) {
+                    h.onPlayerDisconnect(id);
+                }
+            }, "LodGen-Disconnect-" + id.toString().substring(0, 8));
+            thread.setDaemon(true);
+            thread.start();
+        }
+    }
+
+    /** Server thread: a dynamic dimension unloaded; drop its caches and builders */
+    void onWorldUnload(ResourceKey<Level> dimension) {
+        this.dimensions.remove(dimension);
+        this.viewers = this.viewers.stream().filter(v -> !v.level.dimension().equals(dimension)).toList();
+        this.horizonTargets = this.horizonTargets.stream().filter(t -> !t.level().dimension().equals(dimension)).toList();
+        List<Progress> toSave = new ArrayList<>();
+        for (Map<ResourceKey<Level>, Progress> byDim : this.progress.values()) {
+            Progress p = byDim.remove(dimension);
+            if (p != null) {
+                toSave.add(p);
+            }
+        }
+        LodHorizon h = this.horizon;
+        if (this.structureScan != null) {
+            this.structureScan.onWorldUnload(dimension);
+        }
+        if (!toSave.isEmpty() || h != null) {
+            Thread thread = new LodWorkerThread(() -> {
+                toSave.forEach(Progress::save);
+                if (h != null) {
+                    h.onWorldUnload(dimension);
+                }
+            }, "LodGen-Unload-" + dimension.identifier().getPath());
+            thread.setDaemon(true);
+            thread.start();
+        }
+    }
+
     /**
      * What the client found with Voxy's data for this server (see {@link VoxyMarkerPayload}). A missing or other
      * marker means Voxy's data was deleted or is new: everything is sent again. Players who never got a marker (the
      * first time with this version) only get one, so an update does not send everything to everyone again.
+     * Accepted at most once per connection and handled off the server thread so a client cannot stall ticks or spam resets.
      */
     void voxyMarker(ServerPlayer player, long found) {
-        Path file = this.server.getWorldPath(LevelResource.ROOT).resolve("lodgen").resolve("players")
-                .resolve(player.getUUID().toString()).resolve("voxy-marker.txt");
+        UUID id = player.getUUID();
+        Object connection = player.connection;
+        if (this.markerConnections.put(id, connection) == connection) {
+            return;
+        }
+        String name = player.getScoreboardName();
+        boolean host = this.localVoxy && this.server.isSingleplayerOwner(player.nameAndId());
+        List<ResourceKey<Level>> levelKeys = List.copyOf(this.server.levelKeys());
+        Path worldRoot = this.server.getWorldPath(LevelResource.ROOT);
+        Thread thread = new LodWorkerThread(() -> this.handleVoxyMarker(player, id, name, connection, host, found, levelKeys, worldRoot),
+                "LodGen-Marker-" + name);
+        thread.setDaemon(true);
+        thread.start();
+    }
+
+    private void handleVoxyMarker(ServerPlayer player, UUID id, String name, Object connection, boolean host, long found,
+            List<ResourceKey<Level>> levelKeys, Path worldRoot) {
+        if (!this.running) {
+            return;
+        }
+        Path file = worldRoot.resolve("lodgen").resolve("players").resolve(id.toString()).resolve("voxy-marker.txt");
         long marker = 0;
         try {
             if (Files.exists(file)) {
@@ -923,6 +995,7 @@ final class LodGenerator {
         } catch (IOException | NumberFormatException e) {
             LodGen.LOGGER.warn("Could not read {}: {}", file, e.toString());
         }
+        boolean reset = false;
         if (marker == 0) {
             do {
                 marker = new SecureRandom().nextLong();
@@ -935,22 +1008,33 @@ final class LodGenerator {
                 return;
             }
         } else if (found != marker) {
-            boolean host = this.localVoxy && this.server.isSingleplayerOwner(player.nameAndId());
-            this.resetAll(player.getUUID(), host);
-            LodGen.LOGGER.info("{} has no Voxy data from this server (new or deleted): sending all their LODs again", player.getScoreboardName());
-            this.server.execute(() -> player.sendSystemMessage(LodChat.tag()
-                    .append(LodChat.label("Your Voxy data for this server is new: all your LODs are sent again"))));
+            this.resetAll(id, host, levelKeys, worldRoot);
+            reset = true;
+            LodGen.LOGGER.info("{} has no Voxy data from this server (new or deleted): sending all their LODs again", name);
         }
-        if (found != marker && ServerPlayNetworking.canSend(player, VoxyMarkerPayload.TYPE)) {
-            ServerPlayNetworking.send(player, new VoxyMarkerPayload(marker));
+        if (found != marker && this.running) {
+            long finalMarker = marker;
+            boolean notifyReset = reset;
+            this.server.execute(() -> {
+                if (player.connection != connection || player.hasDisconnected()) {
+                    return;
+                }
+                if (notifyReset) {
+                    player.sendSystemMessage(LodChat.tag()
+                            .append(LodChat.label("Your Voxy data for this server is new: all your LODs are sent again")));
+                }
+                if (ServerPlayNetworking.canSend(player, VoxyMarkerPayload.TYPE)) {
+                    ServerPlayNetworking.send(player, new VoxyMarkerPayload(finalMarker));
+                }
+            });
         }
     }
 
     /** Forgets which LODs and horizon this player got, in every dimension, so all of it is sent again */
-    private void resetAll(UUID id, boolean host) {
+    private void resetAll(UUID id, boolean host, List<ResourceKey<Level>> levelKeys, Path worldRoot) {
         Map<ResourceKey<Level>, Progress> loaded = this.progress.getOrDefault(id, Map.of());
-        Path lodgen = this.server.getWorldPath(LevelResource.ROOT).resolve("lodgen");
-        for (ResourceKey<Level> key : this.server.levelKeys()) {
+        Path lodgen = worldRoot.resolve("lodgen");
+        for (ResourceKey<Level> key : levelKeys) {
             Progress progress = loaded.get(key);
             if (progress != null) {
                 progress.clear();
@@ -1430,7 +1514,7 @@ final class LodGenerator {
                     horizonBudget = total;
                     protoBudget = 1;
                 } else if (total >= 2) {
-                    int div = this.horizon.needsRemotePanorama(false) ? 2 : this.horizon.needsNearDetail() && total >= 6 ? 3 : 4;
+                    int div = this.horizon.needsRemotePanorama(true) ? 2 : this.horizon.needsNearDetail() && total >= 6 ? 3 : 4;
                     horizonBudget = Math.max(1, total / div);
                     protoBudget = total - horizonBudget;
                 } else if (this.horizon.needsRemotePanorama(true)) {
@@ -1858,8 +1942,10 @@ final class LodGenerator {
             Task task = tasks.get(taskKey);
             if (task == null) {
                 boolean[] saved = new boolean[size * size];
-                for (int i = 0; savedAt == 0 && i < saved.length; i++) {
-                    saved[i] = dimension.saved.exists(minX + i / size, minZ + i % size);
+                if (savedAt == 0 && size > 1) {
+                    for (int i = 0; i < saved.length; i++) {
+                        saved[i] = dimension.saved.exists(minX + i / size, minZ + i % size);
+                    }
                 }
                 task = new Task(minX, minZ, size, features, saved, savedAt);
                 task.add(recipient);
@@ -1921,7 +2007,8 @@ final class LodGenerator {
                     LodChunk chunk = builder.fromSaved(new ChunkPos(task.minX, task.minZ));
                     chunks = chunk == null ? null : List.of(chunk);
                 } else if ((chunks = this.fromCache(dimension, task)) != null) {
-                    features = task.features || chunks.getFirst().cachedWithFeatures;
+                    LodChunk first = chunks.isEmpty() ? null : chunks.getFirst();
+                    features = task.features || first != null && first.cachedWithFeatures;
                     // A tile's real chunks are not in it
                     int read = 0;
                     for (LodChunk chunk : chunks) {
@@ -1960,7 +2047,6 @@ final class LodGenerator {
                             dimension.level.dimension().identifier(), builder.generatorName());
                 }
             }
-            (task.savedAt != 0 ? dimension.real : task.features ? dimension.tiles : dimension.queued).remove(taskKey);
             if (!this.running) {
                 return;
             }
@@ -1973,6 +2059,7 @@ final class LodGenerator {
                 this.keep(dimension, task, chunks);
             }
         } finally {
+            (task.savedAt != 0 ? dimension.real : task.features ? dimension.tiles : dimension.queued).remove(taskKey);
             this.inFlight.decrementAndGet();
             synchronized (this.workerFinished) {
                 this.workerFinished.notify();
@@ -2076,6 +2163,9 @@ final class LodGenerator {
         List<LodChunk> chunks = features
                 ? builder.buildTile(minX, minZ, size, () -> !this.running || stopped.getAsBoolean())
                 : List.of(builder.build(new ChunkPos(minX, minZ)));
+        if (!this.running || stopped.getAsBoolean()) {
+            return 0;
+        }
         dimension.worked = true;
         this.generated.addAndGet(chunks.size());
         (features ? this.builtFeatures : this.builtTerrain).addAndGet(chunks.size());

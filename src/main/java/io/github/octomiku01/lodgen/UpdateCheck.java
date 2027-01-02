@@ -40,7 +40,7 @@ public final class UpdateCheck {
 
     /** Seconds after joining a world before the message about the update shows */
     public static int messageDelaySeconds() {
-        return LodConfig.load().updateMessageDelay;
+        return LodConfig.read().updateMessageDelay;
     }
 
     /** The newer release found, or null while there is none (or the check has not finished) */
@@ -49,7 +49,7 @@ public final class UpdateCheck {
     }
 
     public static void start() {
-        if (!LodConfig.load().checkForUpdates) {
+        if (!LodConfig.read().checkForUpdates) {
             return;
         }
         Thread thread = new Thread(() -> {

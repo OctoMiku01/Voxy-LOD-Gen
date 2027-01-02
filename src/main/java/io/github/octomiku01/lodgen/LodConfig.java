@@ -6,13 +6,16 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonParser;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.AtomicMoveNotSupportedException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardCopyOption;
 import net.fabricmc.loader.api.FabricLoader;
 
 final class LodConfig {
     private static final Gson GSON = new GsonBuilder().setPrettyPrinting().create();
     private static final Path FILE = FabricLoader.getInstance().getConfigDir().resolve("lodgen.json");
+    private static final Object IO_LOCK = new Object();
 
     private static final int VERSION = 1;
 
@@ -77,8 +80,30 @@ final class LodConfig {
     /** Seconds after joining a world before the update message shows, so it comes after the messages of joining */
     int updateMessageDelay = 10;
 
+    /** Reads the settings without writing back to disk */
+    static LodConfig read() {
+        synchronized (IO_LOCK) {
+            return readInternal().config();
+        }
+    }
+
     static LodConfig load() {
+        synchronized (IO_LOCK) {
+            ReadResult result = readInternal();
+            // Write it back so new options show up in the file, but never overwrite a file that could not be parsed
+            if (result.writable()) {
+                result.config().save();
+            }
+            return result.config();
+        }
+    }
+
+    private record ReadResult(LodConfig config, boolean writable) {
+    }
+
+    private static ReadResult readInternal() {
         LodConfig config = new LodConfig();
+        boolean writable = true;
         try {
             if (Files.exists(FILE)) {
                 JsonElement json = JsonParser.parseString(Files.readString(FILE, StandardCharsets.UTF_8));
@@ -98,15 +123,17 @@ final class LodConfig {
                                 FILE.getFileName(), config.horizonRadius);
                     }
                     config.version = VERSION;
+                } else {
+                    writable = false;
+                    LodGen.LOGGER.error("{} is empty or invalid, using the defaults without overwriting the file", FILE);
                 }
             }
         } catch (IOException | RuntimeException e) {
-            LodGen.LOGGER.error("Could not read {}, using the defaults", FILE, e);
+            writable = false;
+            LodGen.LOGGER.error("Could not read {}, using the defaults without overwriting the file", FILE, e);
         }
         config.clamp();
-        // Write it back so new options show up in the file
-        config.save();
-        return config;
+        return new ReadResult(config, writable);
     }
 
     /** The settings as they are written to the file */
@@ -115,11 +142,19 @@ final class LodConfig {
     }
 
     void save() {
-        try {
-            Files.createDirectories(FILE.getParent());
-            Files.writeString(FILE, this.toJson(), StandardCharsets.UTF_8);
-        } catch (IOException e) {
-            LodGen.LOGGER.error("Could not write {}", FILE, e);
+        synchronized (IO_LOCK) {
+            try {
+                Files.createDirectories(FILE.getParent());
+                Path temp = FILE.resolveSibling(FILE.getFileName() + ".tmp");
+                Files.writeString(temp, this.toJson(), StandardCharsets.UTF_8);
+                try {
+                    Files.move(temp, FILE, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
+                } catch (AtomicMoveNotSupportedException e) {
+                    Files.move(temp, FILE, StandardCopyOption.REPLACE_EXISTING);
+                }
+            } catch (IOException e) {
+                LodGen.LOGGER.error("Could not write {}", FILE, e);
+            }
         }
     }
 
