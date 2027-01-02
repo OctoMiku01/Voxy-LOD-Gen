@@ -2,6 +2,7 @@ package io.github.octomiku01.lodgen;
 
 import io.github.octomiku01.lodgen.mixin.RangeChoiceAccessor;
 import java.util.Arrays;
+import java.util.HashMap;
 import java.util.IdentityHashMap;
 import java.util.Locale;
 import java.util.Map;
@@ -153,11 +154,12 @@ final class LodHorizonSampler {
             this.cellXz = Math.max(1, noiseSettings.getCellWidth());
             this.cellY = Math.max(1, noiseSettings.getCellHeight());
             Map<DensityFunction, DensityFunction> memo = new IdentityHashMap<>();
-            DensityFunction.Visitor optimizer = fn -> optimizeNode(fn, memo);
+            Map<DensityFunction, Cache2DFunction> caches2D = new HashMap<>();
+            DensityFunction.Visitor optimizer = fn -> optimizeNode(fn, memo, caches2D);
             DensityFunction finalDensity = this.randomState.router().finalDensity();
-            this.fastDensity = safeOptimize(finalDensity, optimizer);
-            this.terrainDensity = this.mode == HorizonStyles.MODE_NORMAL ? safeOptimize(stripCaves(finalDensity), optimizer) : this.fastDensity;
             DensityFunction rawSurface = this.randomState.router().preliminarySurfaceLevel();
+            this.fastDensity = safeOptimize(finalDensity, optimizer);
+            this.terrainDensity = this.mode == HorizonStyles.MODE_NORMAL ? safeOptimize(stripCaves(finalDensity, rawSurface), optimizer) : this.fastDensity;
             boolean trivialSurface = rawSurface == DensityFunctions.zero() || rawSurface.minValue() == rawSurface.maxValue();
             this.quickSurface = this.mode == HorizonStyles.MODE_NORMAL && !trivialSurface ? safeOptimize(rawSurface, optimizer) : null;
             DensityFunction erosion = this.randomState.router().erosion();
@@ -183,22 +185,79 @@ final class LodHorizonSampler {
      * with {@code range_choice(terrain, ..1.56, min(terrain, entrances), max(caves, pillars))}. Only the terrain itself is
      * left: a cave entrance would be a hole as wide as a voxel, down to the cave's floor.
      */
-    private static DensityFunction stripCaves(DensityFunction finalDensity) {
-        DensityFunction terrain = finalDensity instanceof DensityFunctions.TwoArgumentSimpleFunction min
-                && min.type() == DensityFunctions.TwoArgumentSimpleFunction.Type.MIN ? min.argument1() : finalDensity;
+    private static DensityFunction stripCaves(DensityFunction finalDensity, DensityFunction surfaceLevel) {
+        DensityFunction terrain = extractTerrainDensity(finalDensity, surfaceLevel);
         // Before the caches are replaced: those are only equal to themselves
-        return safeOptimize(terrain, fn -> {
-            if (fn instanceof RangeChoiceAccessor choice && choice.lodgen$maxExclusive() > 0.0
+        Map<DensityFunction, DensityFunction> memo = new IdentityHashMap<>();
+        return safeOptimize(terrain, fn -> memo.computeIfAbsent(fn, node -> {
+            if (node instanceof RangeChoiceAccessor choice && choice.lodgen$maxExclusive() > 0.0
                     && choice.lodgen$whenInRange() instanceof DensityFunctions.TwoArgumentSimpleFunction min
                     && min.type() == DensityFunctions.TwoArgumentSimpleFunction.Type.MIN
                     && (min.argument1().equals(choice.lodgen$input()) || min.argument2().equals(choice.lodgen$input()))) {
                 return choice.lodgen$input();
             }
-            return fn;
-        });
+            return node;
+        }));
     }
 
-    private static DensityFunction optimizeNode(DensityFunction fn, Map<DensityFunction, DensityFunction> memo) {
+    /**
+     * Unwraps cache/clamp/add wrappers to locate the outer {@code min(terrain, caves)} noodle-cave cut, falling back
+     * to {@code preliminarySurfaceLevel}'s inner {@code FindTopSurface.density()} when present (matching 26.3).
+     */
+    private static DensityFunction extractTerrainDensity(DensityFunction finalDensity, DensityFunction surfaceLevel) {
+        DensityFunction cur = unwrapSimple(finalDensity);
+        for (int depth = 0; depth < 4; depth++) {
+            if (cur instanceof DensityFunctions.TwoArgumentSimpleFunction bin) {
+                if (bin.type() == DensityFunctions.TwoArgumentSimpleFunction.Type.MIN) {
+                    return bin.argument1();
+                }
+                if (bin.type() == DensityFunctions.TwoArgumentSimpleFunction.Type.ADD) {
+                    cur = unwrapSimple(bin.argument1());
+                    continue;
+                }
+            }
+            break;
+        }
+        DensityFunction surf = unwrapSimple(surfaceLevel);
+        if ("FindTopSurface".equals(surf.getClass().getSimpleName())) {
+            DensityFunction inner = invokeDensityAccessor(surf, "density");
+            if (inner != null) {
+                return inner;
+            }
+        }
+        return finalDensity;
+    }
+
+    private static DensityFunction unwrapSimple(DensityFunction fn) {
+        DensityFunction current = fn;
+        for (int depth = 0; depth < 8; depth++) {
+            if (current instanceof DensityFunctions.MarkerOrMarked marker) {
+                current = marker.wrapped();
+            } else if ("Clamp".equals(current.getClass().getSimpleName())) {
+                DensityFunction inner = invokeDensityAccessor(current, "input");
+                if (inner == null) {
+                    break;
+                }
+                current = inner;
+            } else {
+                break;
+            }
+        }
+        return current;
+    }
+
+    private static @Nullable DensityFunction invokeDensityAccessor(DensityFunction fn, String methodName) {
+        try {
+            java.lang.reflect.Method method = fn.getClass().getDeclaredMethod(methodName);
+            method.setAccessible(true);
+            return method.invoke(fn) instanceof DensityFunction inner ? inner : null;
+        } catch (ReflectiveOperationException ignored) {
+            return null;
+        }
+    }
+
+    private static DensityFunction optimizeNode(DensityFunction fn, Map<DensityFunction, DensityFunction> memo,
+            Map<DensityFunction, Cache2DFunction> caches2D) {
         DensityFunction existing = memo.get(fn);
         if (existing != null) {
             return existing;
@@ -209,10 +268,11 @@ final class LodHorizonSampler {
             if (typeName.contains("interpolated") || typeName.contains("cacheallincell") || typeName.contains("cacheonce")) {
                 result = marker.wrapped();
             } else if (typeName.contains("flatcache") || typeName.contains("cache2d")) {
-                result = new Cache2DFunction(marker.wrapped());
+                // Deduplicate identical 2D caches across spline branches by wrapped subgraph (each Cache2DFunction holds 64 KiB)
+                result = caches2D.computeIfAbsent(marker.wrapped(), Cache2DFunction::new);
             }
         } else if (fn.getClass().getSimpleName().contains("EndIsland")) {
-            result = new Cache2DFunction(fn);
+            result = caches2D.computeIfAbsent(fn, Cache2DFunction::new);
         }
         memo.put(fn, result);
         return result;

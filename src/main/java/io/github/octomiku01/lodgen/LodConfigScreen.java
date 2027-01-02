@@ -32,7 +32,7 @@ import org.jetbrains.annotations.Nullable;
  * touched keep their value, unless it lies beyond what the slider offers (set by hand in the file).
  */
 public final class LodConfigScreen extends OptionsSubScreen {
-    private final LodConfig config = LodConfig.load();
+    private final LodConfig config = LodConfig.read();
 
     private final OptionInstance<Boolean> enabled = this.toggle("enabled", this.config.enabled);
     private final OptionInstance<Integer> radius = this.slider("radius", this.config.radius, 1, 4096, null);
@@ -85,9 +85,13 @@ public final class LodConfigScreen extends OptionsSubScreen {
     });
     private @Nullable TabNavigationBar tabBar;
     private int tab;
+    private final List<Object> initialAllOptions;
+    private final List<Object> initialRuntimeOptions;
 
     public LodConfigScreen(Screen parent) {
         super(parent, Minecraft.getInstance().options, Component.translatable("config.lodgen.title"));
+        this.initialAllOptions = this.allOptionValues();
+        this.initialRuntimeOptions = this.runtimeOptionValues();
     }
 
     // The tabs take the place of the title
@@ -248,37 +252,57 @@ public final class LodConfigScreen extends OptionsSubScreen {
         }
     }
 
+    private List<Object> runtimeOptionValues() {
+        return List.of(
+                this.enabled.get(), this.radius.get(), this.featureRadius.get(), this.mapRadius.get(), this.horizonRadius.get(),
+                this.terrainFirst.get(), this.structures.get(), this.sendSavedChunks.get(), this.keepUnderground.get(),
+                this.worldBorder.get(), this.viewDistanceMargin.get(), this.performance.get(), this.threads.get(),
+                this.threadsWhilePaused.get(), this.tickTimeLimit.get(), this.tileSize.get(), this.sendToPlayers.get(),
+                this.farPlayers.get(), this.mapStructures.get(), this.playerRadius.get(), this.playerMapRadius.get(),
+                this.maxChunksPerSecondPerPlayer.get(), this.maxHorizonChunksPerSecondPerPlayer.get());
+    }
+
+    private List<Object> allOptionValues() {
+        return List.of(this.runtimeOptionValues(), this.checkForUpdates.get(), this.updateMessageDelay.get());
+    }
+
     @Override
     public void removed() {
-        this.config.enabled = this.enabled.get();
-        this.config.radius = this.radius.get();
-        this.config.featureRadius = this.featureRadius.get();
-        this.config.mapRadius = this.mapRadius.get();
-        this.config.horizonRadius = this.horizonRadius.get();
-        this.config.terrainFirst = this.terrainFirst.get();
-        this.config.structures = this.structures.get();
-        this.config.sendSavedChunks = this.sendSavedChunks.get();
-        this.config.keepUnderground = this.keepUnderground.get();
-        this.config.worldBorder = this.worldBorder.get();
-        this.config.viewDistanceMargin = this.viewDistanceMargin.get();
-        this.config.performance = this.performance.get();
-        this.config.threads = this.threads.get();
-        this.config.threadsWhilePaused = this.threadsWhilePaused.get();
-        this.config.tickTimeLimit = this.tickTimeLimit.get();
-        this.config.tileSize = this.tileSize.get();
-        this.config.sendToPlayers = this.sendToPlayers.get();
-        this.config.farPlayers = this.farPlayers.get();
-        this.config.mapStructures = this.mapStructures.get();
-        this.config.playerRadius = this.playerRadius.get();
-        this.config.playerMapRadius = this.playerMapRadius.get();
-        this.config.maxChunksPerSecondPerPlayer = this.maxChunksPerSecondPerPlayer.get();
-        this.config.maxHorizonChunksPerSecondPerPlayer = this.maxHorizonChunksPerSecondPerPlayer.get();
-        this.config.checkForUpdates = this.checkForUpdates.get();
-        this.config.updateMessageDelay = this.updateMessageDelay.get();
-        this.config.save();
-        MinecraftServer server = Minecraft.getInstance().getSingleplayerServer();
-        if (server != null) {
-            LodGen.restart(server);
+        boolean changed = !this.allOptionValues().equals(this.initialAllOptions);
+        boolean runtimeChanged = !this.runtimeOptionValues().equals(this.initialRuntimeOptions);
+        if (changed) {
+            this.config.enabled = this.enabled.get();
+            this.config.radius = this.radius.get();
+            this.config.featureRadius = this.featureRadius.get();
+            this.config.mapRadius = this.mapRadius.get();
+            this.config.horizonRadius = this.horizonRadius.get();
+            this.config.terrainFirst = this.terrainFirst.get();
+            this.config.structures = this.structures.get();
+            this.config.sendSavedChunks = this.sendSavedChunks.get();
+            this.config.keepUnderground = this.keepUnderground.get();
+            this.config.worldBorder = this.worldBorder.get();
+            this.config.viewDistanceMargin = this.viewDistanceMargin.get();
+            this.config.performance = this.performance.get();
+            this.config.threads = this.threads.get();
+            this.config.threadsWhilePaused = this.threadsWhilePaused.get();
+            this.config.tickTimeLimit = this.tickTimeLimit.get();
+            this.config.tileSize = this.tileSize.get();
+            this.config.sendToPlayers = this.sendToPlayers.get();
+            this.config.farPlayers = this.farPlayers.get();
+            this.config.mapStructures = this.mapStructures.get();
+            this.config.playerRadius = this.playerRadius.get();
+            this.config.playerMapRadius = this.playerMapRadius.get();
+            this.config.maxChunksPerSecondPerPlayer = this.maxChunksPerSecondPerPlayer.get();
+            this.config.maxHorizonChunksPerSecondPerPlayer = this.maxHorizonChunksPerSecondPerPlayer.get();
+            this.config.checkForUpdates = this.checkForUpdates.get();
+            this.config.updateMessageDelay = this.updateMessageDelay.get();
+            this.config.save();
+            if (runtimeChanged) {
+                MinecraftServer server = Minecraft.getInstance().getSingleplayerServer();
+                if (server != null) {
+                    LodGen.restart(server);
+                }
+            }
         }
         super.removed();
     }

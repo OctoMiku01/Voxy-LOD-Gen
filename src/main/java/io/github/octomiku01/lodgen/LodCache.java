@@ -28,8 +28,9 @@ import java.util.stream.Stream;
 import java.util.zip.GZIPInputStream;
 import java.util.zip.GZIPOutputStream;
 import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
+import it.unimi.dsi.fastutil.objects.Reference2IntOpenHashMap;
 import net.minecraft.core.Holder;
-import net.minecraft.core.IdMapper;
+import net.minecraft.core.IdMap;
 import net.minecraft.core.Registry;
 import net.minecraft.core.RegistryAccess;
 import net.minecraft.core.registries.BuiltInRegistries;
@@ -81,6 +82,8 @@ final class LodCache {
     private final long maxBytes;
     /** Least recently used first; guarded by this */
     private final LinkedHashMap<Path, RegionFile> open = new LinkedHashMap<>(16, 0.75f, true);
+    /** Set by {@link #close}; guarded by this */
+    private boolean closed;
     /**
      * Which chunks each region file has, a bit per chunk, by dimension and then by region and kind (see
      * {@link #indexKey}); loaded from the file's header on first use. Guarded by this
@@ -299,7 +302,7 @@ final class LodCache {
         }
         try (BufferedReader in = new BufferedReader(new InputStreamReader(new GZIPInputStream(Files.newInputStream(file)), StandardCharsets.UTF_8))) {
             int stateCount = Integer.parseInt(in.readLine().trim());
-            IdMapper<BlockState> states = new IdMapper<>(stateCount);
+            List<BlockState> stateList = new ArrayList<>(stateCount);
             int missing = 0;
             for (int id = 0; id < stateCount; id++) {
                 BlockState state = this.statesByName.get(in.readLine());
@@ -307,22 +310,65 @@ final class LodCache {
                     state = now.defaultBlockState();
                     missing++;
                 }
-                states.addMapping(state, id);
+                stateList.add(state);
             }
             int biomeCount = Integer.parseInt(in.readLine().trim());
-            IdMapper<Holder<Biome>> biomes = new IdMapper<>(biomeCount);
+            List<Holder<Biome>> biomeList = new ArrayList<>(biomeCount);
             for (int id = 0; id < biomeCount; id++) {
                 Holder<Biome> biome = this.biomesByName.get(in.readLine());
-                biomes.addMapping(biome != null ? biome : now.defaultBiome(), id);
+                biomeList.add(biome != null ? biome : now.defaultBiome());
             }
             if (missing > 0) {
                 LodGen.LOGGER.info("{} block states of LODs in the cache are gone, they show as air", missing);
             }
+            IdMap<BlockState> states = new FixedSizeIdMap<>(stateList, now.defaultBlockState());
+            IdMap<Holder<Biome>> biomes = new FixedSizeIdMap<>(biomeList, now.defaultBiome());
             return new PalettedContainerFactory(Strategy.createForBlockStates(states), now.defaultBlockState(), now.blockStatesContainerCodec(),
                     Strategy.createForBiomes(biomes), now.defaultBiome(), now.biomeContainerCodec());
         } catch (IOException | RuntimeException e) {
             LodGen.LOGGER.warn("Could not read {}, those LODs are built again: {}", file, e.toString());
             return null;
+        }
+    }
+
+    /**
+     * An {@link IdMap} whose {@link #size()} is always the original count of saved IDs rather than the count of
+     * distinct surviving values: {@link net.minecraft.core.IdMapper#size()} drops when removed blocks or biomes share
+     * the fallback entry, which would shrink the global palette bit width and corrupt cached sections.
+     */
+    private static final class FixedSizeIdMap<T> implements IdMap<T> {
+        private final List<T> byId;
+        private final Reference2IntOpenHashMap<T> toId;
+        private final T fallback;
+
+        FixedSizeIdMap(List<T> byId, T fallback) {
+            this.byId = byId;
+            this.fallback = fallback;
+            this.toId = new Reference2IntOpenHashMap<>(byId.size());
+            this.toId.defaultReturnValue(DEFAULT);
+            for (int id = 0; id < byId.size(); id++) {
+                this.toId.putIfAbsent(byId.get(id), id);
+            }
+        }
+
+        @Override
+        public int getId(T value) {
+            return this.toId.getInt(value);
+        }
+
+        @Override
+        public @Nullable T byId(int id) {
+            return id >= 0 && id < this.byId.size() ? this.byId.get(id) : this.fallback;
+        }
+
+        @Override
+        public int size() {
+            return this.byId.size();
+        }
+
+        @Override
+        public Iterator<T> iterator() {
+            return this.byId.iterator();
         }
     }
 
@@ -359,6 +405,9 @@ final class LodCache {
 
     /** Whether the cache has this chunk's LOD, with features or as terrain only; does not read the LOD itself */
     synchronized boolean has(ResourceKey<Level> dimension, int chunkX, int chunkZ, boolean features) {
+        if (this.closed) {
+            return false;
+        }
         long[] bits = this.presentIn(dimension, chunkX, chunkZ, features);
         int index = indexInRegion(chunkX, chunkZ);
         return (bits[index >> 6] & 1L << (index & 63)) != 0;
@@ -366,7 +415,7 @@ final class LodCache {
 
     /** @return the LOD as {@link LodChunk#encoded()} gave it, with its numbering; null if the cache does not have it */
     synchronized @Nullable Entry get(ResourceKey<Level> dimension, int chunkX, int chunkZ, boolean features) {
-        if (!this.has(dimension, chunkX, chunkZ, features)) {
+        if (this.closed || !this.has(dimension, chunkX, chunkZ, features)) {
             return null;
         }
         Path path = this.file(dimension, chunkX, chunkZ, features);
@@ -384,6 +433,9 @@ final class LodCache {
 
     /** Keeps this LOD; one with features replaces the terrain only one of the same chunk */
     synchronized void put(ResourceKey<Level> dimension, int chunkX, int chunkZ, boolean features, byte[] data) {
+        if (this.closed) {
+            return;
+        }
         Path path = this.file(dimension, chunkX, chunkZ, features);
         ChunkPos pos = new ChunkPos(chunkX, chunkZ);
         try {
@@ -416,6 +468,9 @@ final class LodCache {
 
     /** Deletes the regions used longest ago while the cache is larger than it may be */
     synchronized void trim() {
+        if (this.closed) {
+            return;
+        }
         List<Path> files = this.regionFiles();
         long total = 0;
         for (Path file : files) {
@@ -445,6 +500,7 @@ final class LodCache {
     }
 
     synchronized void close() {
+        this.closed = true;
         for (RegionFile region : this.open.values()) {
             try {
                 region.close();

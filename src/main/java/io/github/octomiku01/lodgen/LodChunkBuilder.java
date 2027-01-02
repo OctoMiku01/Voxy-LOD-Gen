@@ -225,7 +225,7 @@ final class LodChunkBuilder {
         Heightmap.primeHeightmaps(chunk, EnumSet.of(Heightmap.Types.MOTION_BLOCKING, Heightmap.Types.MOTION_BLOCKING_NO_LEAVES,
                 Heightmap.Types.OCEAN_FLOOR, Heightmap.Types.WORLD_SURFACE));
         // Features can only write to the direct neighbours; what they read further out comes from the surroundings
-        StaticCache2D<GenerationChunkHolder> neighbours = StaticCache2D.create(pos.x(), pos.z(), FEATURES_STEP.directDependencies().getRadius(),
+        StaticCache2D<GenerationChunkHolder> neighbours = StaticCache2D.create(pos.x(), pos.z(), FEATURES_STEP.blockStateWriteRadius(),
                 (x, z) -> holders.get(LodGenerator.pack(x, z)));
         WorldGenRegion region = new FeatureRegion(this.level, neighbours, chunk, surroundings);
         this.generator.applyBiomeDecoration(region, chunk, this.structures);

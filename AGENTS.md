@@ -28,7 +28,7 @@ Eigenständige Fabric-Mod (`lodgen`, MIT-Lizenz, GitHub `OctoMiku01/Voxy-LOD-Gen
 .\gradlew.bat runServer  # Startet Dev-Server mit -Dlodgen.benchmark=true (Headless-Benchmark am Spawn)
 ```
 
-- Auf **`mc/26.2`** in einem separaten Worktree muss `voxy_jar` ggf. absolut übergeben werden: `.\gradlew.bat build -Pvoxy_jar=C:\Users\octom\Documents\GitHub\voxy\build\libs\<datei>.jar`.
+- Auf **`mc/26.2`** in einem separaten Worktree muss `voxy_jar` ggf. absolut übergeben werden: `.\gradlew.bat build -Pvoxy_jar=<absoluter-pfad-zu-voxy>\build\libs\<datei>.jar`.
 - In-Game-Befehle für Tests & Diagnose: `/lodgen status [all]`, `/lodgen pause [all]`, `/lodgen resume [all]`, `/lodgen performance <preset>`, `/lodgen reset`, `/lodgen bench [radius]`, `/lodgen compare`, `/lodgen pregen [radius|stop]`.
 
 ## Branches, Versionierung & Release
