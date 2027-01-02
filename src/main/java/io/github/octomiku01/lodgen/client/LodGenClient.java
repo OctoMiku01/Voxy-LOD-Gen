@@ -63,6 +63,7 @@ public class LodGenClient implements ClientModInitializer {
             ClientPlayNetworking.registerGlobalReceiver(VoxyMarkerPayload.TYPE, (payload, context) -> VoxyMarker.receive(payload));
             ClientTickEvents.END_CLIENT_TICK.register(VoxyMarker::tick);
             ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> {
+                MapScreen.forceClose(client);
                 ClientLodReceiver.clear();
                 ClientHorizonReceiver.clear();
                 HorizonStyles.clearClient();
@@ -72,6 +73,7 @@ public class LodGenClient implements ClientModInitializer {
                 MapStructures.clear();
                 MapProgress.clear();
             });
+            ClientLifecycleEvents.CLIENT_STOPPING.register(MapScreen::forceClose);
             ClientPlayNetworking.registerGlobalReceiver(FarEntitiesPayload.TYPE, (payload, context) -> FarEntities.receive(payload, context.client()));
             ClientTickEvents.END_CLIENT_TICK.register(FarEntities::tick);
             LevelRenderEvents.COLLECT_SUBMITS.register(FarEntities::render);

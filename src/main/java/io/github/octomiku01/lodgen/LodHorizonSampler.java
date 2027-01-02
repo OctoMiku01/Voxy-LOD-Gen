@@ -209,10 +209,13 @@ final class LodHorizonSampler {
         for (int depth = 0; depth < 4; depth++) {
             if (cur instanceof DensityFunctions.TwoArgumentSimpleFunction bin) {
                 if (bin.type() == DensityFunctions.TwoArgumentSimpleFunction.Type.MIN) {
+                    if (isTrivial(bin.argument1()) && !isTrivial(bin.argument2())) {
+                        return bin.argument2();
+                    }
                     return bin.argument1();
                 }
                 if (bin.type() == DensityFunctions.TwoArgumentSimpleFunction.Type.ADD) {
-                    cur = unwrapSimple(bin.argument1());
+                    cur = unwrapSimple(isTrivial(bin.argument1()) && !isTrivial(bin.argument2()) ? bin.argument2() : bin.argument1());
                     continue;
                 }
             }
@@ -226,6 +229,10 @@ final class LodHorizonSampler {
             }
         }
         return finalDensity;
+    }
+
+    private static boolean isTrivial(DensityFunction fn) {
+        return fn == DensityFunctions.zero() || fn.minValue() == fn.maxValue();
     }
 
     private static DensityFunction unwrapSimple(DensityFunction fn) {
@@ -500,7 +507,8 @@ final class LodHorizonSampler {
                 }
             }
             int exact = this.exactNoiseHeight(x, z, quick);
-            if ((x & 127) < 16 && (z & 127) < 16) {
+            // Count at most one sample per 128x128 cell so near-first L1/L2 passes cannot bias calibration around spawn
+            if ((x & 127) == 0 && (z & 127) == 0) {
                 this.estimate.learn(exact - quick);
             }
             return exact;
@@ -533,7 +541,7 @@ final class LodHorizonSampler {
         int topCap = this.maxY;
         int alignedMaxY = Math.floorDiv(topCap, this.cellY) * this.cellY;
         int alignedMinY = Math.floorDiv(this.minY, this.cellY) * this.cellY;
-        int stride = this.cellY * 2;
+        int stride = this.cellY;
 
         double prevD = this.density(sx, alignedMaxY, sz);
         int prevY = alignedMaxY;

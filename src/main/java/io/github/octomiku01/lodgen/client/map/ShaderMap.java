@@ -67,6 +67,7 @@ public final class ShaderMap {
                 }
                 return;
             } catch (RuntimeException | LinkageError e) {
+                mode = Mode.NONE;
                 giveUpVoxyAlone(e);
             }
         }
