@@ -14,7 +14,7 @@ import net.minecraft.network.chat.Component;
  */
 final class UpdateNotice {
     private static boolean shown;
-    /** When the message is due, 0 while not in a world */
+    private static boolean pending;
     private static long dueNanos;
 
     private UpdateNotice() {
@@ -22,20 +22,22 @@ final class UpdateNotice {
 
     static void joined() {
         if (!shown) {
-            dueNanos = Math.max(1, System.nanoTime() + UpdateCheck.messageDelaySeconds() * 1_000_000_000L);
+            pending = true;
+            dueNanos = System.nanoTime() + UpdateCheck.messageDelaySeconds() * 1_000_000_000L;
         }
     }
 
     static void left() {
-        dueNanos = 0;
+        pending = false;
     }
 
     static void tick(Minecraft client) {
         UpdateCheck.Update update = UpdateCheck.update();
-        if (shown || dueNanos == 0 || System.nanoTime() - dueNanos < 0 || update == null || client.level == null) {
+        if (shown || !pending || System.nanoTime() - dueNanos < 0 || update == null || client.level == null) {
             return;
         }
         shown = true;
+        pending = false;
         String installed = FabricLoader.getInstance().getModContainer("lodgen")
                 .map(mod -> mod.getMetadata().getVersion().getFriendlyString().split("\\+", 2)[0]).orElse("?");
         Component link = Component.translatable("lodgen.update.open").withStyle(style -> style

@@ -58,6 +58,7 @@ public final class LodOcclusion {
     private static final Map<UUID, Integer> OCCLUDED_RUNS = new HashMap<>();
     private static boolean active;
     private static boolean broken;
+    private static boolean warnedDepthFormat;
     private static @Nullable Field pipelineField;
 
     private LodOcclusion() {
@@ -126,9 +127,19 @@ public final class LodOcclusion {
     }
 
     private static void read(AbstractRenderPipeline pipeline, Viewport<?> viewport) {
-        GlTexture depth = pipeline.fb.getDepthTex();
+        GlTexture depth = pipeline.fb == null ? null : pipeline.fb.getDepthTex();
         if (depth == null || depth.getFormat() != GL30C.GL_DEPTH24_STENCIL8) {
-            throw new IllegalStateException("Voxy's depth buffer is not 24 bit depth with stencil");
+            OCCLUDED_RUNS.clear();
+            if (!warnedDepthFormat) {
+                warnedDepthFormat = true;
+                LodGen.LOGGER.warn("Voxy's depth buffer is not ready or not 24-bit depth+stencil; skipping occlusion until it is");
+            }
+            return;
+        }
+        int width = depth.getWidth();
+        int height = depth.getHeight();
+        if (width <= 0 || height <= 0) {
+            return;
         }
         Integer buffer = FREE_BUFFERS.poll();
         if (buffer == null) {
@@ -138,8 +149,6 @@ public final class LodOcclusion {
             buffer = GL45C.glCreateBuffers();
             GL45C.glNamedBufferData(buffer, MAX_SAMPLES * 4L, GL15C.GL_STREAM_READ);
         }
-        int width = depth.getWidth();
-        int height = depth.getHeight();
         Matrix4f projection = new Matrix4f(viewport.projection);
         Matrix4f view = new Matrix4f(viewport.modelView);
         int count = REQUESTED.size();
@@ -172,8 +181,8 @@ public final class LodOcclusion {
                 if (x < -1 || x > 1 || y < -1 || y > 1) {
                     continue;
                 }
-                int pixelX = Math.min(width - 1, (int) ((x + 1) * 0.5f * width));
-                int pixelY = Math.min(height - 1, (int) ((y + 1) * 0.5f * height));
+                int pixelX = Math.clamp((int) ((x + 1) * 0.5f * width), 0, width - 1);
+                int pixelY = Math.clamp((int) ((y + 1) * 0.5f * height), 0, height - 1);
                 GL45C.glGetTextureSubImage(depth.id, 0, pixelX, pixelY, 0, 1, 1, 1, GL30C.GL_DEPTH_STENCIL, GL30C.GL_UNSIGNED_INT_24_8,
                         4, used * 4L);
                 ids[used] = sample.id;

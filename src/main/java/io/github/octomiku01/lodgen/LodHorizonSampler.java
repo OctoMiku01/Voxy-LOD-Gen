@@ -369,7 +369,8 @@ final class LodHorizonSampler {
                 }
             }
             int exact = this.exactNoiseHeight(this.terrainDensity, x, z, quick);
-            if ((x & 127) < 16 && (z & 127) < 16) {
+            // Count at most one sample per 128x128 cell so near-first L1/L2 passes cannot bias calibration around spawn
+            if ((x & 127) == 0 && (z & 127) == 0) {
                 this.estimate.learn(exact - quick);
             }
             return exact;
@@ -394,7 +395,7 @@ final class LodHorizonSampler {
         int topCap = this.maxY;
         int alignedMaxY = Math.floorDiv(topCap, this.cellY) * this.cellY;
         int alignedMinY = Math.floorDiv(this.minY, this.cellY) * this.cellY;
-        int stride = this.cellY * 2;
+        int stride = this.cellY;
 
         float prevD = this.fullDensity.sampleValue(sx, alignedMaxY, sz);
         int prevY = alignedMaxY;
@@ -623,10 +624,13 @@ final class LodHorizonSampler {
         for (int depth = 0; depth < 4; depth++) {
             if (cur instanceof BinaryFunction bin) {
                 if (bin.type() == BinaryFunction.Type.MIN) {
+                    if (isTrivial(bin.left()) && !isTrivial(bin.right())) {
+                        return bin.right();
+                    }
                     return bin.left();
                 }
                 if (bin.type() == BinaryFunction.Type.ADD) {
-                    cur = unwrapSimple(bin.left());
+                    cur = unwrapSimple(isTrivial(bin.left()) && !isTrivial(bin.right()) ? bin.right() : bin.left());
                     continue;
                 }
             }
@@ -646,6 +650,8 @@ final class LodHorizonSampler {
                 current = cache.input();
             } else if (current instanceof ClampFunction clamp) {
                 current = clamp.input();
+            } else if (current instanceof InterpolatedFunction interp) {
+                current = interp.input();
             } else {
                 break;
             }

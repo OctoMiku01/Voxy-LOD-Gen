@@ -74,10 +74,13 @@ public class MapScreen extends Screen {
     private static boolean netherBroken;
     /** The map stays open behind a screen it opened (Xaero's waypoint screen), which comes back to it */
     private static MapScreen keptOpen;
+    private static Screen keptChild;
 
     private final KeyMapping openKey;
     /** init runs again on every resize */
     private boolean opened;
+    /** True once the map actually activated camera/shaders/Voxy (false in unsupported dimensions) */
+    private boolean mapActive;
     private double viewCenterX;
     private double viewCenterY;
     private double viewCenterZ;
@@ -152,6 +155,7 @@ public class MapScreen extends Screen {
         lastFrameNanos = 0L;
         handingOver = false;
         keptOpen = null;
+        keptChild = null;
         if (!opened) {
             openedAtNanos = System.nanoTime();
             viewCenterY = MAP_VIEW_LEVEL;
@@ -163,9 +167,12 @@ public class MapScreen extends Screen {
         syncWorldCamera();
         if (!opened) {
             opened = true;
-            ShaderMap.open(minecraft);
-            if (MapSettings.get().onlyLods()) {
-                VoxyRange.ingestLoadedChunks(minecraft);
+            if (!isUnsupportedDimension()) {
+                mapActive = true;
+                ShaderMap.open(minecraft);
+                if (MapSettings.get().onlyLods()) {
+                    VoxyRange.ingestLoadedChunks(minecraft);
+                }
             }
         }
     }
@@ -411,8 +418,10 @@ public class MapScreen extends Screen {
         dragging = false;
         middleDragging = false;
         handingOver = true;
+        Screen child = new WaypointNameScreen(this, title, initial, onDone);
         keptOpen = this;
-        minecraft.gui.setScreen(new WaypointNameScreen(this, title, initial, onDone));
+        keptChild = child;
+        minecraft.gui.setScreen(child);
     }
 
     /** Opens Xaero's screen to add a waypoint at the spot; the map comes back once it closes */
@@ -423,6 +432,7 @@ public class MapScreen extends Screen {
             middleDragging = false;
             handingOver = true;
             keptOpen = this;
+            keptChild = screen;
             minecraft.gui.setScreen(screen);
         }
     }
@@ -430,8 +440,26 @@ public class MapScreen extends Screen {
     /** The screen the map handed over to went somewhere else than back to the map: the map is closed then */
     public static void tickKeptOpen(Minecraft minecraft) {
         MapScreen map = keptOpen;
-        if (map != null && (minecraft.gui.screen() == null || minecraft.level == null)) {
-            keptOpen = null;
+        if (map != null) {
+            Screen current = minecraft.gui.screen();
+            if (minecraft.level == null || (current != map && current != keptChild)) {
+                keptOpen = null;
+                keptChild = null;
+                map.handingOver = false;
+                map.closeMap();
+            }
+        }
+    }
+
+    /** Forces map cleanup on disconnect or client shutdown so Iris shaders and camera state are never left stuck */
+    public static void forceClose(Minecraft minecraft) {
+        MapScreen map = keptOpen;
+        if (map == null && minecraft.gui.screen() instanceof MapScreen active) {
+            map = active;
+        }
+        keptOpen = null;
+        keptChild = null;
+        if (map != null) {
             map.handingOver = false;
             map.closeMap();
         }
@@ -507,9 +535,9 @@ public class MapScreen extends Screen {
             }
         }
         shownStructures = shownNow;
-        // Items are drawn above everything else of their stratum: the players and the HUD go on a new one
+        // Items are drawn above everything else of their stratum: the hovered marker gets its own stratum before HUD/players
         g.nextStratum();
-        if (hovered != null && contextMenu == null) {
+        if (hovered != null && contextMenu == null && !isOverHud(mouseX, mouseY)) {
             StructureMarkers.Marker marker = hovered.marker();
             // Drawn again above the others, at its own size, with a thin frame around its backdrop
             int half = hovered.minor() ? 6 : 9;
@@ -529,7 +557,16 @@ public class MapScreen extends Screen {
             g.fill(right - 1, top + 1, right, bottom - 1, 0xFF7DEBFF);
             g.setComponentTooltipForNextFrame(minecraft.font, List.of(hovered.name(),
                     Component.literal(marker.x() + " / " + marker.y() + " / " + marker.z()).withStyle(ChatFormatting.GRAY)), mouseX, mouseY);
+            g.nextStratum();
         }
+    }
+
+    private boolean isOverHud(double mouseX, double mouseY) {
+        return isInsideSettingsButton(mouseX, mouseY)
+                || isInsideSettingsPanel(mouseX, mouseY)
+                || isInsideCutSlider(mouseX, mouseY)
+                || (progressSize > 0 && mouseX >= progressX - 4 && mouseX <= progressX + progressSize + 4
+                    && mouseY >= progressY - 4 && mouseY <= progressY + progressSize + 16);
     }
 
     /** A common structure's icon at a little more than half size, on a backdrop to match */
@@ -603,7 +640,9 @@ public class MapScreen extends Screen {
         if (minecraft.player != null) {
             int px = x + (int) ((minecraft.player.getX() - originX) / blocks * size);
             int pz = y + (int) ((minecraft.player.getZ() - originZ) / blocks * size);
-            g.fill(px - 2, pz - 2, px + 2, pz + 2, 0xFFFFC23B);
+            if (px >= x && px < x + size && pz >= y && pz < y + size) {
+                g.fill(px - 2, pz - 2, px + 2, pz + 2, 0xFFFFC23B);
+            }
         }
         int cx = x + (int) ((viewCenterX - originX) / blocks * size);
         int cz = y + (int) ((viewCenterZ - originZ) / blocks * size);
@@ -1308,6 +1347,11 @@ public class MapScreen extends Screen {
     }
 
     private void closeMap() {
+        if (!mapActive) {
+            MapCamera.deactivate();
+            return;
+        }
+        mapActive = false;
         MapCamera.deactivate();
         // Before Voxy is made again for the shader pack, so the new one gets its own render distance
         VoxyRange.restore();

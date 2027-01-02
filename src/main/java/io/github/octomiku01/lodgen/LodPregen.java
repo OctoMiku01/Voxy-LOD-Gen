@@ -3,6 +3,7 @@ package io.github.octomiku01.lodgen;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
+import java.util.concurrent.CancellationException;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import net.minecraft.commands.CommandSourceStack;
@@ -26,6 +27,8 @@ import org.jetbrains.annotations.Nullable;
  */
 final class LodPregen {
     private static final long REPORT_MILLIS = 30_000;
+    private static final long STOP_WAIT_MILLIS = 10_000;
+    private static final int MAX_LOGGED_ERRORS = 20;
     /** Roughly what a LOD takes in the cache, compressed */
     private static final long BYTES_PER_LOD = 4096;
     private static volatile @Nullable LodPregen current;
@@ -40,6 +43,9 @@ final class LodPregen {
     private final int radius;
     private final BorderBounds border;
     private final int threads;
+    private final Object pauseLock = new Object();
+    private final AtomicInteger errors = new AtomicInteger();
+    private volatile @Nullable Thread mainThread;
     private volatile boolean running = true;
     private volatile String phase = "structures";
     private final AtomicLong done = new AtomicLong();
@@ -91,7 +97,9 @@ final class LodPregen {
             }
             LodPregen pregen = new LodPregen(source, generator, config, radius);
             current = pregen;
-            new LodWorkerThread(pregen::run, "LodGen-Pregen").start();
+            Thread thread = new LodWorkerThread(pregen::run, "LodGen-Pregen");
+            pregen.mainThread = thread;
+            thread.start();
             List<String> parts = new ArrayList<>();
             if (structures) {
                 parts.add("structures");
@@ -113,15 +121,35 @@ final class LodPregen {
         if (pregen == null) {
             return LodChat.warning("Nothing is being prepared");
         }
-        pregen.running = false;
+        pregen.signalStop();
         return LodChat.success("Stopped; /lodgen pregen goes on from there");
     }
 
-    /** When the server stops or the generation starts over */
+    /** When the server stops or the generation starts over: waits until pregen workers have stopped using the cache */
     static void stopQuietly() {
-        LodPregen pregen = current;
-        if (pregen != null) {
-            pregen.running = false;
+        LodPregen pregen;
+        Thread thread;
+        synchronized (LodPregen.class) {
+            pregen = current;
+            if (pregen == null) {
+                return;
+            }
+            pregen.signalStop();
+            thread = pregen.mainThread;
+        }
+        if (thread != null && thread != Thread.currentThread()) {
+            try {
+                thread.join(STOP_WAIT_MILLIS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+
+    private void signalStop() {
+        this.running = false;
+        synchronized (this.pauseLock) {
+            this.pauseLock.notifyAll();
         }
     }
 
@@ -213,10 +241,15 @@ final class LodPregen {
     /** Waits while the generation is paused or the server slow; @return false once stopped */
     private boolean mayGo() {
         while (this.running && (this.generator.isPaused() || this.generator.isThrottled())) {
-            try {
-                Thread.sleep(500);
-            } catch (InterruptedException e) {
-                return false;
+            synchronized (this.pauseLock) {
+                if (!this.running) {
+                    return false;
+                }
+                try {
+                    this.pauseLock.wait(500);
+                } catch (InterruptedException e) {
+                    return false;
+                }
             }
         }
         return this.running;
@@ -294,7 +327,20 @@ final class LodPregen {
             if (tile == Long.MIN_VALUE) {
                 break;
             }
-            this.generator.pregenerate(this.level, saved, ChunkPos.getX(tile), ChunkPos.getZ(tile), size, true, () -> !this.running);
+            int minX = ChunkPos.getX(tile);
+            int minZ = ChunkPos.getZ(tile);
+            try {
+                this.generator.pregenerate(this.level, saved, minX, minZ, size, true, () -> !this.running);
+            } catch (CancellationException e) {
+                return;
+            } catch (RuntimeException e) {
+                if (!this.running) {
+                    return;
+                }
+                if (this.errors.incrementAndGet() <= MAX_LOGGED_ERRORS) {
+                    LodGen.LOGGER.error("Could not pregenerate LOD tile {}, {}", minX, minZ, e);
+                }
+            }
             this.done.addAndGet((long) size * size);
         }
         while (this.mayGo()) {
@@ -302,7 +348,20 @@ final class LodPregen {
             if (chunk == Long.MIN_VALUE) {
                 return;
             }
-            this.generator.pregenerate(this.level, saved, ChunkPos.getX(chunk), ChunkPos.getZ(chunk), 1, false, () -> !this.running);
+            int chunkX = ChunkPos.getX(chunk);
+            int chunkZ = ChunkPos.getZ(chunk);
+            try {
+                this.generator.pregenerate(this.level, saved, chunkX, chunkZ, 1, false, () -> !this.running);
+            } catch (CancellationException e) {
+                return;
+            } catch (RuntimeException e) {
+                if (!this.running) {
+                    return;
+                }
+                if (this.errors.incrementAndGet() <= MAX_LOGGED_ERRORS) {
+                    LodGen.LOGGER.error("Could not pregenerate LOD chunk {}, {}", chunkX, chunkZ, e);
+                }
+            }
             this.done.incrementAndGet();
         }
     }

@@ -557,6 +557,7 @@ public final class VoxyCoarseSink implements CoarseSink {
                 try {
                     long[] dst = child._unsafeGetRawDataArray();
                     boolean readyToLink = false;
+                    boolean emptiedL0 = false;
                     synchronized (sectionLock(childLvl, cx, cy, cz)) {
                         if (upgradeSeeded) {
                             int delta = replaceMaskedColumnsDelta(parentData, ox << 4, oy << 4, oz << 4, dst, existingCol);
@@ -565,6 +566,7 @@ public final class VoxyCoarseSink implements CoarseSink {
                                 if (childLvl == 0 && delta != 0) {
                                     child.addNonEmptyBlockCount(delta);
                                     l0StateChanged = child.updateLvl0State();
+                                    emptiedL0 = l0StateChanged && child.getNonEmptyChildren() == 0;
                                 }
                                 engine.markDirty(child, WorldEngine.UPDATE_TYPE_BLOCK_BIT
                                         | (l0StateChanged ? WorldEngine.UPDATE_TYPE_CHILD_EXISTENCE_BIT : 0), 0x3F);
@@ -590,6 +592,9 @@ public final class VoxyCoarseSink implements CoarseSink {
                     }
                     if (!alreadyLinked && readyToLink
                             && ((CoarseWorldSection) (Object) parent).lodgen$markChildNonEmpty(childIdx) != 0) {
+                        anyLinked = true;
+                    } else if (alreadyLinked && emptiedL0
+                            && ((CoarseWorldSection) (Object) parent).lodgen$clearChildNonEmpty(childIdx) != 0) {
                         anyLinked = true;
                     }
                 } finally {
@@ -760,7 +765,8 @@ public final class VoxyCoarseSink implements CoarseSink {
         // Round to nearest voxel boundary so adjacent LOD levels (L4/L3/L2/L1/L0) align vertically without stepped gaps
         int effH = (h + half) & ~(scale - 1);
         if (floating) {
-            effH = Math.max(bottomY + scale, effH);
+            int alignedBottom = bottomY & ~(scale - 1);
+            effH = Math.max(alignedBottom + scale, effH);
         }
         int effSea = (seaLevel + half) & ~(scale - 1);
         int effTreeCanopyBottom = treeTop > h ? Math.max(effH, (treeCanopyBottom + half) & ~(scale - 1)) : effH;

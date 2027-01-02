@@ -35,4 +35,19 @@ public abstract class WorldSectionMixin implements CoarseWorldSection {
         } while (!NON_EMPTY_CHILD_HANDLE.compareAndSet((WorldSection) (Object) this, prev, next));
         return prev == 0 ? 2 : 1;
     }
+
+    @Override
+    public int lodgen$clearChildNonEmpty(int childIdx) {
+        byte mask = (byte) ~(1 << childIdx);
+        byte prev;
+        byte next;
+        do {
+            prev = this.getNonEmptyChildren();
+            next = (byte) (prev & mask);
+            if (prev == next) {
+                return 0;
+            }
+        } while (!NON_EMPTY_CHILD_HANDLE.compareAndSet((WorldSection) (Object) this, prev, next));
+        return next == 0 ? 2 : 1;
+    }
 }
