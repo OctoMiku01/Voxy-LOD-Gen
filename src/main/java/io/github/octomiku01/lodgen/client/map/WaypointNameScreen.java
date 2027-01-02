@@ -15,25 +15,32 @@ final class WaypointNameScreen extends Screen {
     private static final int MAX_LENGTH = 48;
 
     private final Screen map;
-    private final String initial;
     private final Consumer<String> onDone;
+    private String currentText;
     private EditBox field;
 
     WaypointNameScreen(Screen map, Component title, String initial, Consumer<String> onDone) {
         super(title);
         this.map = map;
-        this.initial = initial;
+        this.currentText = initial;
         this.onDone = onDone;
     }
 
     @Override
     protected void init() {
+        boolean firstInit = this.field == null;
+        if (this.field != null) {
+            this.currentText = this.field.getValue();
+        }
         int fieldW = Math.min(240, this.width - 40);
         this.field = new EditBox(this.font, (this.width - fieldW) / 2, this.height / 2 - 20, fieldW, 20, this.title);
         this.field.setMaxLength(MAX_LENGTH);
-        this.field.setValue(this.initial);
+        this.field.setValue(this.currentText);
+        this.field.setResponder(value -> this.currentText = value);
         this.field.moveCursorToEnd(false);
-        this.field.setHighlightPos(0);
+        if (firstInit) {
+            this.field.setHighlightPos(0);
+        }
         this.addRenderableWidget(this.field);
         this.addRenderableWidget(Button.builder(CommonComponents.GUI_DONE, button -> this.done())
                 .bounds(this.width / 2 - 102, this.height / 2 + 8, 100, 20).build());

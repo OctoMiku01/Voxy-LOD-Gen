@@ -596,16 +596,6 @@ final class LodGenerator {
         return spots;
     }
 
-    /** Whether this player already got a real LOD of the chunk in their dimension (generated or read from the save) */
-    boolean hasReal(LodHorizon.Target target, long key) {
-        Viewer viewer = this.viewerOf(target.id());
-        if (viewer == null || viewer.level != target.level()) {
-            return false;
-        }
-        Progress progress = this.progressOf(viewer);
-        return progress.isDone(key, false) || progress.hasSaved(key, 1);
-    }
-
     /** Whether Voxy runs in this game instance */
     boolean localVoxy() {
         return this.localVoxy;

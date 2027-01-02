@@ -279,7 +279,10 @@ public final class HorizonStyles {
         int normalY = mode == MODE_CEILING ? Math.min(maxY - 8, Math.max(minY + 16, seaLevel + 6))
                 : mode == MODE_FLOATING ? Math.min(maxY - 16, Math.max(minY + 48, 64))
                 : Math.min(maxY - 16, Math.max(minY + 16, seaLevel + 8));
-        int midHighY = Math.min(maxY - 8, normalY + 44);
+        boolean isBadlandsBiome = biome.is(BiomeTags.IS_BADLANDS);
+        int midHighY = isBadlandsBiome
+                ? Math.min(maxY - 8, Math.max(normalY + 6, seaLevel + 12))
+                : Math.min(maxY - 8, normalY + 44);
         int highY = Math.min(maxY - 8, normalY + 88);
         // Rules treat the ground just below the water differently from the sea floor
         boolean ocean = biome.is(BiomeTags.IS_OCEAN) || biome.is(BiomeTags.IS_DEEP_OCEAN);
@@ -297,19 +300,23 @@ public final class HorizonStyles {
                 ? evalRule(rule, biome, underwaterY, 1, 32, true, frozenWater, seaLevel, surface, jsonOps)
                 : EvalResult.NONE;
 
-        boolean badlands = topRes.badlands || fillerRes.badlands || highRes.badlands || biome.is(BiomeTags.IS_BADLANDS);
+        boolean badlands = topRes.badlands || fillerRes.badlands || highRes.badlands || isBadlandsBiome;
 
         BlockState top = pickBlock(topRes.state, fallbackTop(biome, mode, defaultBlock, snowy));
         BlockState filler = pickBlock(fillerRes.state, fallbackFiller(biome, mode, defaultBlock, top));
         BlockState underwater = pickBlock(waterRes.state, fallbackUnderwater(biome, defaultBlock));
         BlockState deep = defaultBlock;
 
-        // Detect an elevation band where the surface changes (e.g. rocky/snowy peaks or wooded badlands plateau)
+        // Detect an elevation band where the surface changes (e.g. badlands terracotta mesas, rocky or snowy peaks)
         BlockState highTop = top;
         int highElevationY = NO_HIGH_BAND;
         BlockState midState = pickBlock(midHighRes.state, null);
         BlockState highState = pickBlock(highRes.state, null);
-        if (midState != null && midState != top) {
+        boolean highIsSnow = highState != null && (highState.is(Blocks.SNOW_BLOCK) || highState.is(Blocks.POWDER_SNOW) || highState.is(BlockTags.ICE));
+        if (highIsSnow && highState != top && !isBadlandsBiome) {
+            highTop = highState;
+            highElevationY = midState != null && midState.equals(highState) ? midHighY : highY;
+        } else if (midState != null && midState != top) {
             highTop = midState;
             highElevationY = midHighY;
         } else if (highState != null && highState != top) {
