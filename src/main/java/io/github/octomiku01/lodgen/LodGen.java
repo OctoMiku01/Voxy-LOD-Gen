@@ -7,6 +7,7 @@ import java.util.Locale;
 import java.util.function.Supplier;
 import net.fabricmc.api.ModInitializer;
 import net.fabricmc.fabric.api.command.v2.CommandRegistrationCallback;
+import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLevelEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerLifecycleEvents;
 import net.fabricmc.fabric.api.event.lifecycle.v1.ServerTickEvents;
 import net.fabricmc.fabric.api.networking.v1.PayloadTypeRegistry;
@@ -74,6 +75,12 @@ public class LodGen implements ModInitializer {
             if (generator != null) {
                 generator.onPlayerDisconnect(handler.getPlayer().getUUID());
             }
+        });
+        ServerLevelEvents.UNLOAD.register((server, level) -> {
+            if (generator != null) {
+                generator.onWorldUnload(level.dimension());
+            }
+            StructureMarkers.unload(level.dimension());
         });
 
         ServerLifecycleEvents.SERVER_STARTED.register(server -> {

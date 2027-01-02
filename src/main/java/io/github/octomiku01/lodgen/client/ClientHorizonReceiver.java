@@ -26,8 +26,10 @@ final class ClientHorizonReceiver {
     private static final int MAX_QUEUED = 200_000;
     private static final int MAX_PENDING = 10_000;
 
-    private record Work(ClientLevel level, LodCoarseHorizonPayload payload) {
+    private record Work(@Nullable ClientLevel level, @Nullable LodCoarseHorizonPayload payload) {
     }
+
+    private static final Work CLEAR_SENTINEL = new Work(null, null);
 
     private record Written(ClientLevel level, HorizonReceiptPayload.Entry entry) {
     }
@@ -62,6 +64,10 @@ final class ClientHorizonReceiver {
         QUEUE.clear();
         WRITTEN.clear();
         built = 0;
+        if (thread != null) {
+            // Wake the background thread so it drops references to the disconnected ClientLevel and VoxyCoarseSink
+            QUEUE.offer(CLEAR_SENTINEL);
+        }
     }
 
     static int built() {
@@ -124,6 +130,11 @@ final class ClientHorizonReceiver {
         try {
             while (true) {
                 Work work = QUEUE.take();
+                if (work == CLEAR_SENTINEL || work.level() == null || work.payload() == null) {
+                    currentLevel = null;
+                    sink = null;
+                    continue;
+                }
                 if (work.level() != currentLevel) {
                     currentLevel = work.level();
                     sink = null;
