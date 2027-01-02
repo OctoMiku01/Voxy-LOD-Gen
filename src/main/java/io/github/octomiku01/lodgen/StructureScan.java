@@ -1,8 +1,8 @@
 package io.github.octomiku01.lodgen;
 
-import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import net.minecraft.resources.ResourceKey;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.world.level.ChunkPos;
@@ -23,7 +23,7 @@ final class StructureScan {
     private final LodGenerator generator;
     private final LodConfig config;
     private final Thread thread;
-    private final Map<ResourceKey<Level>, LodStructures> structures = new HashMap<>(); // scan thread only
+    private final Map<ResourceKey<Level>, LodStructures> structures = new ConcurrentHashMap<>();
     private volatile boolean running = true;
     /** Regions done since the scan last had nothing to do, and since when; scan thread only */
     private int regionsDone;
@@ -35,6 +35,10 @@ final class StructureScan {
         this.thread = new LodWorkerThread(this::run, "LodGen-Structures");
         this.thread.setPriority(Thread.MIN_PRIORITY);
         this.thread.start();
+    }
+
+    void onWorldUnload(ResourceKey<Level> dimension) {
+        this.structures.remove(dimension);
     }
 
     /**

@@ -20,6 +20,7 @@ public final class RealChunkIngest implements LodChunk.SectionConsumer {
     private final int x;
     private final int z;
     private boolean accepted;
+    private boolean markedReal;
     private int lastY;
     private @Nullable LevelChunkSection last;
     private @Nullable DataLayer lastSky;
@@ -32,9 +33,6 @@ public final class RealChunkIngest implements LodChunk.SectionConsumer {
         this.z = z;
         this.engine = world.getOrCreateEngine();
         this.accepted = this.engine != null && this.engine.isLive();
-        if (this.accepted) {
-            RealChunks.of(this.engine).add(x, z);
-        }
     }
 
     @Override
@@ -52,6 +50,9 @@ public final class RealChunkIngest implements LodChunk.SectionConsumer {
             RealChunks.of(this.engine).clearAbove(this.x, this.z, this.lastY + 1, this.level.getMaxSectionY(),
                     this.level.dimensionType().hasSkyLight() ? 15 : 0);
             this.ingestLast();
+            if (!this.accepted) {
+                RealChunks.of(this.engine).cancelClearAbove(this.x, this.z);
+            }
         }
         return this.accepted;
     }
@@ -59,6 +60,10 @@ public final class RealChunkIngest implements LodChunk.SectionConsumer {
     private void ingestLast() {
         if (this.accepted && this.last != null) {
             this.accepted = VoxelIngestService.rawIngest(this.world, this.last, this.x, this.lastY, this.z, this.lastBlock, this.lastSky);
+            if (this.accepted && !this.markedReal) {
+                this.markedReal = true;
+                RealChunks.of(this.engine).add(this.x, this.z);
+            }
         }
     }
 }

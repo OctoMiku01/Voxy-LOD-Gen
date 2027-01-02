@@ -1,6 +1,6 @@
 package io.github.octomiku01.lodgen;
 
-import it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap;
+import it.unimi.dsi.fastutil.longs.Long2ObjectLinkedOpenHashMap;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -12,6 +12,7 @@ import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.Arrays;
 import net.minecraft.world.level.chunk.storage.RegionFileVersion;
+import org.jetbrains.annotations.Nullable;
 
 /**
  * Knows which chunks of a dimension already exist as fully generated chunks on disk, and when they were last saved.
@@ -25,6 +26,7 @@ import net.minecraft.world.level.chunk.storage.RegionFileVersion;
  */
 final class SavedChunks {
     private static final long MAX_AGE_MILLIS = 60_000;
+    private static final int MAX_REGIONS = 2048;
     private static final int SECTOR_BYTES = 4096;
     private static final int EXTERNAL_FLAG = 128;
     /** NBT: string tag, name length 6, "Status" */
@@ -32,14 +34,27 @@ final class SavedChunks {
     private static final byte[] FULL_STATUS = "minecraft:full".getBytes(StandardCharsets.UTF_8);
 
     private static final class Region {
-        final long[] full = new long[1024 / 64];
-        final int[] offsets = new int[1024];
-        final int[] timestamps = new int[1024];
+        /** Null when the region file does not exist or has no full chunks (avoids allocating 8.4 KiB per empty region) */
+        final long @Nullable [] full;
+        final int @Nullable [] offsets;
+        final int @Nullable [] timestamps;
         long readAt;
+
+        Region(boolean empty) {
+            if (empty) {
+                this.full = null;
+                this.offsets = null;
+                this.timestamps = null;
+            } else {
+                this.full = new long[1024 / 64];
+                this.offsets = new int[1024];
+                this.timestamps = new int[1024];
+            }
+        }
     }
 
     private final Path regionDir;
-    private final Long2ObjectOpenHashMap<Region> regions = new Long2ObjectOpenHashMap<>();
+    private final Long2ObjectLinkedOpenHashMap<Region> regions = new Long2ObjectLinkedOpenHashMap<>(64);
 
     SavedChunks(Path regionDir) {
         this.regionDir = regionDir;
@@ -58,11 +73,17 @@ final class SavedChunks {
         int regionZ = chunkZ >> 5;
         long key = LodGenerator.pack(regionX, regionZ);
         long now = System.currentTimeMillis();
-        Region region = this.regions.get(key);
+        Region region = this.regions.getAndMoveToLast(key);
         if (region == null || now - region.readAt > MAX_AGE_MILLIS) {
             region = this.read(regionX, regionZ, region);
             region.readAt = now;
-            this.regions.put(key, region);
+            this.regions.putAndMoveToLast(key, region);
+            while (this.regions.size() > MAX_REGIONS) {
+                this.regions.removeFirst();
+            }
+        }
+        if (region.full == null) {
+            return 0;
         }
         int index = (chunkX & 31) | (chunkZ & 31) << 5;
         if ((region.full[index >> 6] & 1L << (index & 63)) == 0) {
@@ -71,16 +92,17 @@ final class SavedChunks {
         return Math.max(1, region.timestamps[index]);
     }
 
-    private Region read(int regionX, int regionZ, Region previous) {
-        Region region = new Region();
+    private Region read(int regionX, int regionZ, @Nullable Region previous) {
         Path file = this.regionDir.resolve("r." + regionX + "." + regionZ + ".mca");
         try (FileChannel channel = FileChannel.open(file, StandardOpenOption.READ)) {
             ByteBuffer header = ByteBuffer.allocate(2 * SECTOR_BYTES);
             readFully(channel, header, 0);
             header.flip();
             if (header.remaining() < 2 * SECTOR_BYTES) {
-                return region;
+                return new Region(true);
             }
+            Region region = new Region(false);
+            boolean anyFull = false;
             for (int index = 0; index < 1024; index++) {
                 region.offsets[index] = header.getInt(index * 4);
                 region.timestamps[index] = header.getInt(SECTOR_BYTES + index * 4);
@@ -91,23 +113,27 @@ final class SavedChunks {
                     continue;
                 }
                 boolean full;
-                if (previous != null && previous.offsets[index] == offset && previous.timestamps[index] == region.timestamps[index]) {
+                if (previous != null && previous.full != null && previous.offsets[index] == offset
+                        && previous.timestamps[index] == region.timestamps[index]) {
                     full = (previous.full[index >> 6] & 1L << (index & 63)) != 0;
                 } else {
                     full = isFull(channel, offset);
                 }
                 if (full) {
                     region.full[index >> 6] |= 1L << (index & 63);
+                    anyFull = true;
                 }
             }
+            return anyFull ? region : new Region(true);
         } catch (NoSuchFileException e) {
-            return region;
+            return new Region(true);
         } catch (IOException e) {
             LodGen.LOGGER.warn("Could not read region file {}", file, e);
             // Treat the region as fully saved: better no LOD than overwriting real chunks
+            Region region = new Region(false);
             Arrays.fill(region.full, -1L);
+            return region;
         }
-        return region;
     }
 
     /** Anything that cannot be read counts as a real chunk */

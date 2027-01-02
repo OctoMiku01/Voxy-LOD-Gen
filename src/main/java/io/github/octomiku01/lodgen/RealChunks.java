@@ -113,6 +113,11 @@ public final class RealChunks {
         }
     }
 
+    /** Removes a queued clear-above request if Voxy rejected the chunk's final section */
+    void cancelClearAbove(int cx, int cz) {
+        this.clearings.remove(LodGenerator.pack(cx, cz));
+    }
+
     /** Before a section of a real chunk is written, with {@link #insertLock} held */
     public void beforeInsert(WorldEngine engine, int cx, int cz) {
         this.add(cx, cz);

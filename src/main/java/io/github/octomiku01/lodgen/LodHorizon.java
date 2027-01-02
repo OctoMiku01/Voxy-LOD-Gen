@@ -165,6 +165,8 @@ final class LodHorizon {
         /** Only the host; created when first served without loading Voxy on dedicated servers */
         @Nullable CoarseSink sink;
         boolean sinkUnavailable;
+        /** When to retry creating the host sink after Voxy was not ready yet */
+        long sinkRetryAt;
 
         /** The bucket holds at least one job: with a lower limit it takes longer to fill, but it does get full */
         double tokensAt(long now, double limit) {
@@ -204,6 +206,15 @@ final class LodHorizon {
 
         boolean skips(int lvl, long key) {
             return this.done[lvl].contains(key) || this.sent[lvl].contains(key) || this.failed[lvl].contains(key);
+        }
+
+        boolean hasUnconfirmed() {
+            for (int lvl = 1; lvl <= 4; lvl++) {
+                if (!this.sent[lvl].isEmpty()) {
+                    return true;
+                }
+            }
+            return false;
         }
 
         boolean hasFailed() {
@@ -328,23 +339,43 @@ final class LodHorizon {
     }
 
     // Guarded by this
+    private boolean hostSinkReady(Watcher watcher, long now) {
+        if (watcher.sink != null) {
+            return !watcher.sink.busy();
+        }
+        return !watcher.sinkUnavailable || now >= watcher.sinkRetryAt;
+    }
+
+    // Guarded by this
+    private boolean needsRestartReceiving(Target target, Watcher watcher) {
+        return !target.host() && target.player() != null
+                && (this.receiving.get(target.id()) != watcher || watcher.receiver != target.player())
+                && watcher.hasUnconfirmed();
+    }
+
+    // Guarded by this
     private boolean needsPanorama(boolean host, double tokens) {
         if (this.schedulingErrors.get() >= MAX_LOGGED_ERRORS) {
             return false;
         }
+        this.takeReceipts();
+        long now = System.currentTimeMillis();
         List<Target> targets = this.generator.horizonTargets();
         for (Target target : targets) {
             if (target.host() != host) {
                 continue;
             }
             Watcher watcher = this.watcherOf(target);
-            if (target.host() && (watcher.sinkUnavailable || (watcher.sink != null && watcher.sink.busy()))) {
+            if (target.host() && !this.hostSinkReady(watcher, now)) {
                 continue;
             }
-            if (!host && watcher.tokensAt(System.currentTimeMillis(), this.config.maxHorizonChunksPerSecondPerPlayer) < tokens) {
+            if (!host && watcher.tokensAt(now, this.config.maxHorizonChunksPerSecondPerPlayer) < tokens) {
                 continue;
             }
-            if (this.focusPending(target, watcher) || watcher.walk.stage <= PANORAMA_LAST_STAGE || watcher.needsRecenter(target, BorderBounds.of(target.level(), this.config))) {
+            if (this.needsRestartReceiving(target, watcher)
+                    || this.focusPending(target, watcher)
+                    || watcher.walk.stage <= PANORAMA_LAST_STAGE
+                    || watcher.needsRecenter(target, BorderBounds.of(target.level(), this.config))) {
                 return true;
             }
         }
@@ -364,9 +395,16 @@ final class LodHorizon {
 
     /** Whether any active player is currently sharpening mid-field L3 -> L2 -> L1 around them */
     synchronized boolean needsNearDetail() {
+        if (this.schedulingErrors.get() >= MAX_LOGGED_ERRORS) {
+            return false;
+        }
+        long now = System.currentTimeMillis();
         List<Target> targets = this.generator.horizonTargets();
         for (Target target : targets) {
             Watcher watcher = this.watcherOf(target);
+            if (target.host() && !this.hostSinkReady(watcher, now)) {
+                continue;
+            }
             if (watcher.walk.stage > PANORAMA_LAST_STAGE && watcher.walk.stage <= NEAR_DETAIL_LAST_STAGE) {
                 return true;
             }
@@ -376,10 +414,21 @@ final class LodHorizon {
 
     /** Whether any active player still has coarse horizon work (L4..L1) remaining */
     synchronized boolean hasWork() {
+        if (this.schedulingErrors.get() >= MAX_LOGGED_ERRORS) {
+            return false;
+        }
+        this.takeReceipts();
+        long now = System.currentTimeMillis();
         List<Target> targets = this.generator.horizonTargets();
         for (Target target : targets) {
             Watcher watcher = this.watcherOf(target);
-            if (this.focusPending(target, watcher) || watcher.walk.stage < PASSES.length || watcher.needsRecenter(target, BorderBounds.of(target.level(), this.config))) {
+            if (target.host() && !this.hostSinkReady(watcher, now)) {
+                continue;
+            }
+            if (this.needsRestartReceiving(target, watcher)
+                    || this.focusPending(target, watcher)
+                    || watcher.walk.stage < PASSES.length
+                    || watcher.needsRecenter(target, BorderBounds.of(target.level(), this.config))) {
                 return true;
             }
         }
@@ -414,6 +463,7 @@ final class LodHorizon {
     }
 
     synchronized Status status(Target target) {
+        this.takeReceipts();
         Watcher watcher = this.watcherOf(target);
         int lvl;
         int ring;
@@ -572,6 +622,51 @@ final class LodHorizon {
         };
     }
 
+    /** Drops a disconnected player's horizon watchers from memory after flushing unsaved progress */
+    synchronized void onPlayerDisconnect(UUID id) {
+        this.takeReceipts();
+        this.receiving.remove(id);
+        Map<ResourceKey<Level>, Watcher> byDim = this.watchers.remove(id);
+        if (byDim != null) {
+            for (Watcher watcher : byDim.values()) {
+                if (watcher.unsaved) {
+                    watcher.unsaved = false;
+                    save(watcher.file, watcher.format, watcher.done);
+                }
+            }
+        }
+    }
+
+    /** Releases cached horizon data for a dynamically unloaded dimension */
+    void onWorldUnload(ResourceKey<Level> dimension) {
+        synchronized (this) {
+            for (Map<ResourceKey<Level>, Watcher> byDim : this.watchers.values()) {
+                Watcher watcher = byDim.remove(dimension);
+                if (watcher != null && watcher.unsaved) {
+                    watcher.unsaved = false;
+                    save(watcher.file, watcher.format, watcher.done);
+                }
+            }
+            this.receiving.values().removeIf(w -> w.dimension.equals(dimension));
+        }
+        this.estimates.remove(dimension);
+        synchronized (this.gridCache) {
+            this.gridCache.keySet().removeIf(k -> k.dimension().equals(dimension));
+        }
+        synchronized (this.l2Heights) {
+            this.l2Heights.keySet().removeIf(k -> k.dimension().equals(dimension));
+        }
+    }
+
+    private boolean stillHostTarget(Target target) {
+        for (Target current : this.generator.horizonTargets()) {
+            if (current.host() && current.id().equals(target.id()) && current.level() == target.level()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private Result build(Job job, Map<ResourceKey<Level>, LodHorizonSampler> samplers) throws InterruptedException {
         ServerLevel level = job.target.level();
         ResourceKey<Level> dim = level.dimension();
@@ -600,13 +695,19 @@ final class LodHorizon {
             if (sink == null) {
                 return Result.NOT_NOW;
             }
-            while (this.running) {
+            for (int attempts = 0; attempts < 20 && this.isActiveThread(Thread.currentThread()) && this.stillHostTarget(job.target); attempts++) {
                 if (sink.writeGroup(lvl, columns)) {
                     this.builtSections.addAndGet(columns.size());
                     this.coveredChunks.addAndGet(chunksPerJob(lvl));
                     return Result.DONE;
                 }
                 Thread.sleep(250);
+            }
+            synchronized (this) {
+                if (job.watcher.sink == sink) {
+                    job.watcher.sink = null;
+                    job.watcher.sinkRetryAt = System.currentTimeMillis() + 2_000;
+                }
             }
             return Result.NOT_NOW;
         }
@@ -730,11 +831,16 @@ final class LodHorizon {
         Watcher watcher = this.watcherOf(target);
         if (target.host()) {
             if (watcher.sink == null) {
+                if (watcher.sinkUnavailable && now < watcher.sinkRetryAt) {
+                    return null;
+                }
                 watcher.sink = VoxyCoarseSink.create(target.level());
                 watcher.sinkUnavailable = watcher.sink == null;
                 if (watcher.sink == null) {
+                    watcher.sinkRetryAt = now + 2_000;
                     return null;
                 }
+                watcher.sinkRetryAt = 0;
             }
             if (watcher.sink.busy()) {
                 return null;

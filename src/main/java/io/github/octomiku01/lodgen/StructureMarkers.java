@@ -212,6 +212,14 @@ public final class StructureMarkers {
         }
     }
 
+    /** Releases a dynamically unloaded dimension's markers after queueing a final save */
+    static void unload(ResourceKey<Level> dimension) {
+        Store store = STORES.remove(dimension);
+        if (store != null) {
+            WRITER.execute(store::save);
+        }
+    }
+
     private static @Nullable Store storeOf(ServerLevel level) {
         if (server != level.getServer()) {
             // A builder of a world that is closing, or LODs built without a running generator
